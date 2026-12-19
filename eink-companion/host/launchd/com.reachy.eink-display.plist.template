@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.reachy.eink-display</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__REPO_DIR__/eink-companion/host/.venv/bin/python</string>
+    <string>__REPO_DIR__/eink-companion/host/display_service.py</string>
+  </array>
+  <key>WorkingDirectory</key><string>__REPO_DIR__/eink-companion/host</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>StandardOutPath</key><string>__HOME__/.reachy-eink/logs/display_service.out</string>
+  <key>StandardErrorPath</key><string>__HOME__/.reachy-eink/logs/display_service.err</string>
+</dict>
+</plist>

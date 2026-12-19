@@ -1,0 +1,24 @@
+Reachy Desk Companion
+Copyright 2026 mills-builds
+
+This product includes software licensed under the Apache License, Version 2.0.
+
+Upstream & Third-Party Attributions:
+- Pollen Robotics — reachy_mini (v1.16.0) & reachy_mini_conversation_app (v1.3.1),
+  Apache License 2.0 (https://github.com/pollen-robotics/reachy_mini,
+  https://github.com/pollen-robotics/reachy_mini_conversation_app).
+  Includes hosted voice catalog & Robotic (en-reachy_r) preset changes from
+  Andrés Marafioti's PR 636 (commit 78895a3, Apache License 2.0).
+- openWakeWord (v0.6.0) by David Scripka and contributors, Apache License 2.0
+  (https://github.com/dscripka/openWakeWord). Inference code and base audio
+  feature extractors are vendored in wake-word/src/reachy_wake_app/vendor/openwakeword/.
+  Note: bundled custom wake/sleep ONNX model weights (hey_reachy.onnx, sleep_reachy_v2.onnx)
+  should be treated as CC BY-NC-SA 4.0 (non-commercial) due to openWakeWord's upstream
+  training/validation dataset licensing; see wake-word/src/reachy_wake_app/models/LICENSE.md.
+- Chiwai Chan — offline "Hey Reachy" Vosk wake-up architecture inspiration
+  (https://www.chiwaichan.co.nz/blog/2026/06/24/reachy-mini-offline-voice-wake-up-vosk/).
+- SEENGREAT / Waveshare — ESP32-C6 e-Paper Driver Board hardware pinout and
+  Waveshare 7.5" 800x480 BW e-Paper panel protocol. Vendor demo driver files are
+  NOT redistributed here; fetch them via eink-companion/firmware/fetch_vendor_drivers.sh.
+
+See THIRD_PARTY.md for full details, licenses, and modifications.

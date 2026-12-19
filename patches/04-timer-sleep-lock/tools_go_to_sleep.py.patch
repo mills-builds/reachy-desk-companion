@@ -1,0 +1,60 @@
+--- a/tools/go_to_sleep.py
++++ b/tools/go_to_sleep.py
+@@ -19,7 +19,12 @@
+     needs_response = False
+     parameters_schema = {
+         "type": "object",
+-        "properties": {},
++        "properties": {
++            "force": {
++                "type": "boolean",
++                "description": "Set true ONLY if the user explicitly confirms they want to cancel running timers and sleep anyway.",
++            }
++        },
+         "required": [],
+     }
+ 
+@@ -28,6 +33,43 @@
+         if deps.go_to_sleep is None:
+             return {"error": "go_to_sleep is unavailable in this runtime"}
+ 
++        force = bool(kwargs.get("force", False))
++        try:
++            import json as _json, os as _os, time as _time
++            with open("/tmp/reachy_active_timers.json", "r", encoding="utf-8") as _fh:
++                _tdata = _json.load(_fh)
++            _pid = _tdata.get("pid")
++            _alive = True
++            if isinstance(_pid, int) and _pid > 0:
++                try:
++                    _os.kill(_pid, 0)
++                except ProcessLookupError:
++                    _alive = False
++                except PermissionError:
++                    _alive = True
++            _active = [t for t in _tdata.get("timers", []) if isinstance(t, dict) and float(t.get("ends_at", 0)) > _time.time()] if _alive else []
++        except Exception:
++            _active = []
++
++        if _active and not force:
++            rem_s = max(1, int(round(float(_active[0]["ends_at"]) - _time.time())))
++            label = _active[0].get("label", "timer")
++            logger.info("go_to_sleep blocked_by_timer: %d active timer(s), next=%r (%ds left)", len(_active), label, rem_s)
++            raise RuntimeError(
++                f"blocked_by_timer: A timer ({label}, about {rem_s} seconds left) is still running. "
++                "Do not go to sleep yet — tell the owner how much time is left and ask if they want to cancel the timer first."
++            )
++        if _active and force:
++            try:
++                import sys as _sys
++                _tdir = "/home/pollen/reachy_brains/external_tools"
++                if _tdir not in _sys.path:
++                    _sys.path.insert(0, _tdir)
++                from _timer_manager import get_timer_manager
++                get_timer_manager().cancel_timers(deps=deps)
++            except Exception as exc:
++                logger.warning("Failed to cancel timers before forced sleep: %s", exc)
++
+         logger.info("Tool call: go_to_sleep")
+         try:
+             return await asyncio.to_thread(deps.go_to_sleep)

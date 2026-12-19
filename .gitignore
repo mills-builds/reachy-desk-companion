@@ -1,0 +1,46 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
+
+# Local secrets & runtime config
+.env
+*.env
+!*.env.example
+config.yaml
+wifi_secrets.h
+*.bak*
+*.orig
+
+# Local state & logs
+state/
+logs/
+*.log
+*.jsonl
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# Firmware build outputs & fetched vendor drivers
+eink-companion/firmware/build/
+eink-companion/firmware/epd_7inch5_bw.*
+eink-companion/firmware/epd_gui.*
+eink-companion/firmware/fonts.h
+eink-companion/firmware/font*.cpp
+eink-companion/firmware/adc_bat.*
+eink-companion/firmware/sd_card.*
+
+# OS cruft
+.DS_Store
+._*
+
+# Rendered local templates (contain host paths)
+*.plist
+eink-companion/host/morning_list.sh
+memory-architecture/systemd/*.service
+eink-companion/host/systemd/*.service
+
+# Runtime e-ink preview renders (including camera portraits)
+previews/

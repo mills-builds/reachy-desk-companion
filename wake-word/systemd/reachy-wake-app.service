@@ -1,0 +1,17 @@
+# Always-on listener: starts at boot even while Reachy is asleep (a dashboard "startup app"
+# only starts after the robot's first wake-up). Runs as the same user as the daemon so it sees ~/.asoundrc.
+[Unit]
+Description=Reachy Mini offline "Hey Reachy" wake / "go to sleep" listener
+After=reachy-mini-daemon.service sound.target
+Wants=reachy-mini-daemon.service
+
+[Service]
+Type=simple
+User=pollen
+ExecStart=/venvs/apps_venv/bin/python -u -m reachy_wake_app.main
+Restart=on-failure
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

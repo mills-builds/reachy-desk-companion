@@ -1,0 +1,10 @@
+--- a/tools/core_tools.py
++++ b/tools/core_tools.py
+@@ -44,6 +44,7 @@
+     camera_enabled: bool = False
+     motion_duration_s: float = 1.0
+     go_to_sleep: Callable[[], dict[str, Any]] | None = None
++    handler: Any | None = None  # Active ConversationHandler (wired by LocalStream)
+     # NFC accessory reader (injected at runtime by console.py)
+     nfc_client: Any | None = None  # NfcDaemonClient
+     blank_tag_present: bool = False  # True while a blank NFC tag is on the reader

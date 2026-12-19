@@ -1,0 +1,15 @@
+[Unit]
+Description=Gemini Live bridge for reachy_mini_conversation_app (OpenAI Realtime protocol on ws://127.0.0.1:8765/v1/realtime)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/reachy_brains/bridge
+ExecStart=%h/reachy_brains/venv/bin/python %h/reachy_brains/bridge/gemini_bridge.py
+Restart=on-failure
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

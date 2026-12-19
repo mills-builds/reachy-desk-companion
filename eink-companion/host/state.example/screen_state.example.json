@@ -1,0 +1,9 @@
+{
+  "today": {"title": "Today", "items": [{"text": "Test Reachy wake word", "done": false}]},
+  "tomorrow": {"title": "Tomorrow", "items": []},
+  "shopping": {"title": "Shopping list", "store": "Parts", "items": []},
+  "notes": [],
+  "timers": [],
+  "reminders": [],
+  "showing": "idle"
+}

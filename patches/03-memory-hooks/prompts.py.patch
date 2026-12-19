@@ -1,0 +1,49 @@
+--- a/prompts.py
++++ b/prompts.py
+@@ -5,6 +5,35 @@
+ 
+ from reachy_mini_conversation_app.config import HF_SPEECH_LANGUAGES, config, get_default_voice
+ from reachy_mini_conversation_app.memory import format_memory_for_prompt
++
++
++import sys
++
++
++def _reachy_memory_brief() -> str:
++    """reachy-memory hook: Tier 1 wake brief (live from the Mac, else the cached copy)."""
++    import importlib.util as _ilu
++    import os as _os
++    from pathlib import Path as _P
++    try:
++        tools_dir = _os.environ.get("REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY")
++        candidates = ([_P(tools_dir)] if tools_dir else []) + [
++            _P.home() / "reachy_brains" / "external_tools",
++        ]
++        for d in candidates:
++            f = d / "_reachy_memory_client.py"
++            if f.is_file():
++                mod = sys.modules.get("reachy_memory_client")
++                if mod is None:
++                    spec = _ilu.spec_from_file_location("reachy_memory_client", f)
++                    mod = _ilu.module_from_spec(spec)
++                    sys.modules["reachy_memory_client"] = mod
++                    spec.loader.exec_module(mod)
++                brief, _src = mod.fetch_brief()
++                return brief
++    except Exception:  # never break the conversation over memory
++        logger.warning("reachy-memory: wake brief unavailable", exc_info=True)
++    return ""
+ from reachy_mini_conversation_app.profile_store import (
+     DEFAULT_PROFILE_NAME,
+     ProfileDefinition,
+@@ -66,6 +96,10 @@
+             "whatever language these instructions are written in."
+         )
+ 
++    _brief = _reachy_memory_brief()  # reachy-memory hook
++    if _brief:
++        instructions = f"{_brief}\n\n{instructions}"
++
+     memory_prompt = format_memory_for_prompt(instance_path)
+     if memory_prompt:
+         return f"{memory_prompt}\n\n{instructions}"

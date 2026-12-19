@@ -1,0 +1,15 @@
+[Unit]
+Description=Reachy Desk Companion Local Memory Service (port 8771)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=__REPO_DIR__/memory-architecture
+Environment=REACHY_MEMORY_VAULT=__VAULT_DIR__
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=__REPO_DIR__/memory-architecture/.venv/bin/python __REPO_DIR__/memory-architecture/memory_service.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

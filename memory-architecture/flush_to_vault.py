@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""flush_to_vault.py - Tier 3 nightly handoff: distill Reachy sessions & captures into your Markdown/Obsidian vault.
+
+Runs nightly (launchd com.reachy.memory-flush) or manually:
+  python3 flush_to_vault.py --dry-run   # preview markdown note without writing
+  python3 flush_to_vault.py             # write note to $REACHY_MEMORY_VAULT/Reachy/episodic/
+
+Steps:
+ 1. Read ~/.reachy-memory/sessions/*.jsonl, pending_captures.jsonl, and retracted_ids.json.
+ 2. Skip trivial sessions (< 2 meaningful user turns or greeting/time-only chatter).
+ 3. Secret-scan the output for API keys, private keys, and credentials; redact any match.
+ 4. Write an episodic Markdown note into <vault>/Reachy/episodic/YYYY-MM-DD-reachy-sessions.md
+    and append explicit remember_now captures to <vault>/Reachy/facts.md.
+ 5. Record exported IDs in ~/.reachy-memory/flush_state.json so nothing is exported twice.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import indexer as ix  # noqa: E402
+
+STATE_PATH = ix.STATE_DIR / "flush_state.json"
+
+SECRET_PATTERNS = [
+    r"sk-[A-Za-z0-9]{20,}",
+    r"xai-[A-Za-z0-9]{20,}",
+    r"gh[pousr]_[A-Za-z0-9]{30,}",
+    r"github_pat_[A-Za-z0-9_]{20,}",
+    r"AKIA[0-9A-Z]{16}",
+    r"AIza[0-9A-Za-z_-]{30,}",
+    r"xox[abprs]-[A-Za-z0-9-]+",
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----",
+    r"(?i:(password|passwd|secret|api[_-]?key|token)\s*[:=]\s*\S{6,})",
+    r"\b[0-9]{13,19}\b",
+]
+SECRET_RE = re.compile("|".join("(?:" + p + ")" for p in SECRET_PATTERNS))
+
+TRIVIAL_USER = re.compile(
+    r"^\W*(hey |hi |ok |okay )?reachy\W*$|^\W*(what time is it|what'?s the time|what is the time|what day is it|"
+    r"hello|hi|hey|thanks|thank you|go to sleep|good night|goodnight|are you there|you there|never mind|nothing)\W*$",
+    re.I,
+)
+TOOL_LINE = re.compile(r"Used tool |^\{.*\}$|^\[.*\]$", re.S)
+
+
+def load_state() -> dict:
+    try:
+        d = json.loads(STATE_PATH.read_text())
+        for k in ("sessions", "captures", "retractions", "notes"):
+            d.setdefault(k, [])
+        return d
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {"sessions": [], "captures": [], "retractions": [], "notes": []}
+
+
+def save_state(d: dict) -> None:
+    ix.ensure_state_dirs()
+    tmp = STATE_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(d, indent=2))
+    os.replace(tmp, STATE_PATH)
+
+
+def read_session(path: Path) -> dict:
+    meta = {"session_id": path.stem}
+    turns = []
+    for rec in ix.read_jsonl(path):
+        if rec.get("type") == "session":
+            meta.update(rec)
+        else:
+            turns.append(rec)
+    meta["turn_list"] = turns
+    return meta
+
+
+def meaningful_user_turns(turns: list[dict]) -> list[str]:
+    out = []
+    for t in turns:
+        if t.get("role") != "user":
+            continue
+        txt = (t.get("text") or "").strip()
+        if len(txt) < 3 or TRIVIAL_USER.match(txt):
+            continue
+        out.append(txt)
+    return out
+
+
+def is_trivial(sess: dict) -> bool:
+    return len(meaningful_user_turns(sess["turn_list"])) < 2
+
+
+def fmt_turn(t: dict) -> str:
+    txt = (t.get("text") or "").strip().replace("\n", " ")
+    if TOOL_LINE.search(txt):
+        txt = txt[:300]
+    ts = t.get("ts") or ""
+    role = t.get("role") or "unknown"
+    return f"- [{ts}] **{role}:** {txt}"
+
+
+def redact_secrets(text: str) -> tuple[str, int]:
+    hits = 0
+
+    def _sub(_m):
+        nonlocal hits
+        hits += 1
+        return "[REDACTED]"
+
+    return SECRET_RE.sub(_sub, text), hits
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Flush Reachy sessions & captures to your Markdown vault")
+    ap.add_argument("--dry-run", action="store_true", help="Print generated note without writing")
+    args = ap.parse_args()
+
+    state = load_state()
+    done_sess = set(state["sessions"])
+    done_caps = set(state["captures"])
+    done_rets = set(state["retractions"])
+
+    sessions_dir = ix.STATE_DIR / "sessions"
+    new_sessions = []
+    if sessions_dir.is_dir():
+        for p in sorted(sessions_dir.glob("*.jsonl")):
+            sid = p.stem
+            if sid in done_sess:
+                continue
+            sess = read_session(p)
+            if not is_trivial(sess):
+                new_sessions.append(sess)
+            elif not args.dry_run:
+                state["sessions"].append(sid)
+
+    new_caps = [c for c in ix.read_jsonl(ix.PENDING_PATH) if c.get("id") and c["id"] not in done_caps]
+    retracted = ix.load_retracted()
+    new_rets = [r for r in sorted(retracted) if r not in done_rets]
+
+    if not new_sessions and not new_caps and not new_rets:
+        print("Nothing new to flush.")
+        if not args.dry_run:
+            save_state(state)
+        return 0
+
+    today = dt.date.today().isoformat()
+    lines = ["---", f"date: {today}", "tags: [reachy, episodic]", "---", "", f"# Reachy Sessions — {today}", ""]
+
+    if new_caps:
+        lines.append("## Explicit Captures (remember_now)")
+        for c in new_caps:
+            lines.append(f"- {c['id']} ({c.get('ts', '')}): {c.get('text', '')}")
+        lines.append("")
+
+    if new_rets:
+        lines.append("## Retracted Facts (forget_memory)")
+        for rid in new_rets:
+            lines.append(f"- Retracted {rid}")
+        lines.append("")
+
+    for s in new_sessions:
+        lines.append(f"## Session {s['session_id']}")
+        for t in s["turn_list"]:
+            lines.append(fmt_turn(t))
+        lines.append("")
+
+    body, redacted_count = redact_secrets("\n".join(lines) + "\n")
+    if redacted_count:
+        print(f"Redacted {redacted_count} secret-like string(s) before writing.")
+
+    if args.dry_run:
+        print(body)
+        return 0
+
+    reachy_root = ix.ALLOWLIST["reachy"]
+    ep_dir = reachy_root / "episodic"
+    ep_dir.mkdir(parents=True, exist_ok=True)
+    out_file = ep_dir / f"{today}-reachy-sessions.md"
+    with out_file.open("a", encoding="utf-8") as fh:
+        fh.write(body)
+
+    if new_caps:
+        facts_file = reachy_root / "facts.md"
+        facts_file.parent.mkdir(parents=True, exist_ok=True)
+        with facts_file.open("a", encoding="utf-8") as fh:
+            for c in new_caps:
+                safe_txt, _ = redact_secrets(str(c.get("text", "")))
+                fh.write(f"- {c['id']} ({today}): {safe_txt}\n")
+
+    for s in new_sessions:
+        state["sessions"].append(s["session_id"])
+    for c in new_caps:
+        state["captures"].append(c["id"])
+    for r in new_rets:
+        state["retractions"].append(r)
+    state["notes"].append(str(out_file))
+    save_state(state)
+    print(f"Flushed {len(new_sessions)} session(s), {len(new_caps)} capture(s), {len(new_rets)} retraction(s) -> {out_file}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

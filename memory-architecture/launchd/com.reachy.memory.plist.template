@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.reachy.memory</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__REPO_DIR__/memory-architecture/.venv/bin/python</string>
+    <string>__REPO_DIR__/memory-architecture/memory_service.py</string>
+  </array>
+  <key>WorkingDirectory</key><string>__REPO_DIR__/memory-architecture</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>PYTHONDONTWRITEBYTECODE</key><string>1</string>
+    <key>REACHY_MEMORY_VAULT</key><string>__VAULT_DIR__</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>StandardOutPath</key><string>__HOME__/.reachy-memory/logs/memory_service.out</string>
+  <key>StandardErrorPath</key><string>__HOME__/.reachy-memory/logs/memory_service.err</string>
+</dict>
+</plist>

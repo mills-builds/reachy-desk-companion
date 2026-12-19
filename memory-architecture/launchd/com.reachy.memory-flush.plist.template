@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.reachy.memory-flush</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__REPO_DIR__/memory-architecture/.venv/bin/python</string>
+    <string>__REPO_DIR__/memory-architecture/flush_to_vault.py</string>
+  </array>
+  <key>WorkingDirectory</key><string>__REPO_DIR__/memory-architecture</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>PYTHONDONTWRITEBYTECODE</key><string>1</string>
+    <key>REACHY_MEMORY_VAULT</key><string>__VAULT_DIR__</string>
+  </dict>
+  <key>RunAtLoad</key><false/>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key><integer>23</integer>
+    <key>Minute</key><integer>30</integer>
+  </dict>
+  <key>StandardOutPath</key><string>__HOME__/.reachy-memory/logs/flush.log</string>
+  <key>StandardErrorPath</key><string>__HOME__/.reachy-memory/logs/flush.err</string>
+</dict>
+</plist>

@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""memory_service.py - LAN memory service on the Mac for Reachy's three-tier memory.
+
+Same pattern as the e-ink display service (com.reachy.eink-display): bound to the Mac's
+LAN address plus localhost, port 8771, clients must be on the home network.
+
+  GET  /health   status, index counts, FTS5/Ollama readiness, allowlisted roots
+  GET  /brief    Tier 1 wake brief (<= 2400 chars): Reachy/wake-brief.md + active pending captures
+  POST /recall   {"query","scope":"reachy"|"wiki"|"all","limit":3} -> compact snippets, latency, mode
+  POST /capture  {"fact","category","pin_to_brief"} -> appended to pending_captures.jsonl, indexed now
+  POST /forget   {"query"} or {"id"} -> suppresses matching captures, records retraction for the vault flusher
+  POST /sessions completed Reachy session (JSON {"session_id","turns"} or raw JSONL) -> ~/.reachy-memory/sessions/
+  GET  /allowlist/check?path=...  diagnostic for the allowlist security test (never returns file content)
+
+Reads the vault only through indexer.py's allowlist. Never writes to ~/reachy-vault.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import secrets
+import socket
+import sys
+import threading
+import time
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse, parse_qs
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import indexer as ix  # noqa: E402
+
+PORT = int(os.environ.get("REACHY_MEMORY_PORT", "8771"))
+LOG_DIR = ix.STATE_DIR / "logs"
+LOG_PATH = LOG_DIR / "memory_service.log"
+MAX_BODY = 4_000_000
+CATEGORIES = ("preference", "project", "person", "fact")
+MAX_FACT_CHARS = 400
+START = time.time()
+
+# Same secret patterns as flush_to_vault.py (never store credentials in memory).
+SECRET_RE = re.compile(
+    r"(sk-[A-Za-z0-9]{20,}|xai-[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_|AKIA[0-9A-Z]{16}|"
+    r"AIza[0-9A-Za-z_-]{30,}|xox[abprs]-|-----BEGIN [A-Z ]*PRIVATE KEY|"
+    r"(password|passwd|secret|api[_-]?key|token)\s*[:=]\s*\S{6,}|\b[0-9]{13,19}\b)", re.I)
+SENSITIVE_WORDS = re.compile(r"\b(password|passcode|pin code|credit card|card number|cvv|social security|ssn)\b", re.I)
+
+_write_lock = threading.Lock()
+
+
+def log(msg: str) -> None:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    line = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S") + " " + msg
+    with open(LOG_PATH, "a") as f:
+        f.write(line + "\n")
+    print(line, flush=True)
+
+
+def lan_ip() -> str:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("10.255.255.1", 9))
+        return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        s.close()
+
+
+def allowed(addr: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(addr)
+    except ValueError:
+        return False
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return ip.is_private or ip.is_loopback or ip.is_link_local
+
+
+def new_id(prefix: str) -> str:
+    return prefix + "_" + dt.datetime.now().strftime("%Y%m%d%H%M%S") + "_" + secrets.token_hex(3)
+
+
+# ---------------------------------------------------------------- operations
+
+def do_capture(body: dict) -> tuple[int, dict]:
+    fact = body.get("fact")
+    if not isinstance(fact, str) or not fact.strip():
+        return 400, {"ok": False, "error": "fact must be a non-empty string"}
+    fact = " ".join(fact.split())
+    if len(fact) > MAX_FACT_CHARS:
+        fact = fact[: MAX_FACT_CHARS - 3] + "..."
+    if SECRET_RE.search(fact) or SENSITIVE_WORDS.search(fact):
+        return 422, {"ok": False, "error": "refused: looks like a secret or sensitive detail; not stored",
+                     "say": "I don't keep passwords or payment details in memory."}
+    category = body.get("category", "fact")
+    if category not in CATEGORIES:
+        category = "fact"
+    pin = bool(body.get("pin_to_brief", False))
+    source = str(body.get("source", "reachy"))[:40]
+    client_id = body.get("client_id")
+    t0 = time.perf_counter()
+    with _write_lock:
+        for cap in ix.active_captures():
+            if ix.norm(cap.get("fact", "")) == ix.norm(fact) or (client_id and cap.get("client_id") == client_id):
+                return 200, {"ok": True, "id": cap["id"], "duplicate": True, "fact": cap.get("fact"),
+                             "index_ms": 0.0, "latency_ms": round((time.perf_counter() - t0) * 1000, 1)}
+        cid = new_id("cap")
+        rec = {"type": "capture", "id": cid, "ts": ix.now_iso(), "fact": fact, "category": category,
+               "pin_to_brief": pin, "source": source, "status": "active"}
+        if client_id:
+            rec["client_id"] = str(client_id)[:80]
+        ix.append_jsonl(ix.PENDING_PATH, rec)
+        index_ms = ix.live_index_captures()
+        ix.refresh_snapshot()
+    log("capture " + cid + " category=" + category + " pin=" + str(pin))
+    return 200, {"ok": True, "id": cid, "fact": fact, "category": category, "pin_to_brief": pin,
+                 "index_ms": round(index_ms, 2),
+                 "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+                 "say": "Got it, I'll remember that."}
+
+
+def do_forget(body: dict) -> tuple[int, dict]:
+    query = body.get("query")
+    fid = body.get("id")
+    if not fid and (not isinstance(query, str) or not query.strip()):
+        return 400, {"ok": False, "error": "forget requires 'query' or 'id'"}
+    t0 = time.perf_counter()
+    with _write_lock:
+        caps = ix.active_captures()
+        if fid:
+            matches = [c for c in caps if c["id"] == fid]
+        else:
+            nq = ix.norm(query)
+            terms = [t for t in ix.query_terms(query)]
+            matches = [c for c in caps if nq and nq in ix.norm(c.get("fact", ""))]
+            if not matches and terms:
+                matches = [c for c in caps if all(t in ix.norm(c.get("fact", "")) for t in terms)]
+        ret = ix.read_retracted()
+        rid = new_id("ret")
+        removed = []
+        for c in matches:
+            ix.append_jsonl(ix.PENDING_PATH, {"type": "status", "id": c["id"], "status": "retracted", "ts": ix.now_iso()})
+            if c["id"] not in ret["ids"]:
+                ret["ids"].append(c["id"])
+            removed.append({"id": c["id"], "fact": c.get("fact")})
+        if isinstance(query, str) and query.strip():
+            q = " ".join(query.split())[:200]
+            if q not in ret["queries"]:
+                ret["queries"].append(q)
+        entry = {"id": rid, "ts": ix.now_iso(), "query": query if isinstance(query, str) else None,
+                 "capture_ids": [c["id"] for c in matches], "exported": False, "queued_for_flush": True}
+        ret["retractions"].append(entry)
+        ix.write_retracted(ret)
+        ix.live_index_captures()
+        ix.refresh_snapshot()
+    log("forget " + rid + " removed=" + str(len(removed)))
+    return 200, {"ok": True, "retraction_id": rid, "removed": removed, "queued_for_flush": True,
+                 "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+                 "say": "Okay, I'll forget that." if removed or query else "Nothing matched."}
+
+
+_SID_OK = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
+
+
+def do_sessions(raw: bytes, ctype: str) -> tuple[int, dict]:
+    t0 = time.perf_counter()
+    text = raw.decode("utf-8", "replace")
+    turns: list[dict] = []
+    sid = None
+    meta: dict = {}
+    stripped = text.lstrip()
+    if stripped.startswith("{") and "\n" not in stripped.strip():
+        try:
+            obj = json.loads(stripped)
+        except json.JSONDecodeError:
+            return 400, {"ok": False, "error": "invalid JSON"}
+        sid = obj.get("session_id")
+        turns = obj.get("turns") or []
+        meta = {k: v for k, v in obj.items() if k not in ("turns",)}
+    else:
+        try:
+            obj = json.loads(stripped)
+            if isinstance(obj, dict) and "turns" in obj:
+                sid = obj.get("session_id")
+                turns = obj.get("turns") or []
+                meta = {k: v for k, v in obj.items() if k != "turns"}
+        except json.JSONDecodeError:
+            for line in stripped.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(rec, dict) and rec.get("type") == "session" and not sid:
+                    sid = rec.get("session_id")
+                    meta.update(rec)
+                elif isinstance(rec, dict):
+                    if not sid and rec.get("session_id"):
+                        sid = rec.get("session_id")
+                    turns.append(rec)
+    if not sid:
+        sid = "sess_" + dt.datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + secrets.token_hex(2)
+    sid = str(sid)
+    if not _SID_OK.match(sid):
+        return 400, {"ok": False, "error": "session_id may only contain letters, digits, dot, dash, underscore"}
+    clean = []
+    for t in turns:
+        if not isinstance(t, dict):
+            continue
+        role = str(t.get("role", ""))[:20]
+        txt = t.get("text", t.get("content", ""))
+        if not isinstance(txt, str):
+            txt = json.dumps(txt, ensure_ascii=False)
+        clean.append({"ts": t.get("ts"), "role": role, "text": txt[:4000]})
+    ix.ensure_state_dirs()
+    path = ix.SESSIONS_DIR / (sid + ".jsonl")
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(json.dumps({"type": "session", "session_id": sid, "received_at": ix.now_iso(),
+                            "started_at": meta.get("started_at"), "ended_at": meta.get("ended_at"),
+                            "turns": len(clean)}, ensure_ascii=False) + "\n")
+        for t in clean:
+            f.write(json.dumps(t, ensure_ascii=False) + "\n")
+    os.replace(tmp, path)
+    ix.refresh_snapshot()
+    log("session " + sid + " turns=" + str(len(clean)))
+    return 200, {"ok": True, "session_id": sid, "turns": len(clean), "stored": str(path),
+                 "latency_ms": round((time.perf_counter() - t0) * 1000, 1)}
+
+
+def do_health() -> dict:
+    snap = ix.snapshot()
+    return {"ok": True, "service": "reachy-memory", "version": 1,
+            "uptime_s": round(time.time() - START),
+            "index": {"files": snap["files"], "chunks": snap["chunks"], "embeddings": snap["embeddings"],
+                      "fts5": snap["fts5"], "last_index": snap["last_index"]},
+            "ollama": {"ready": snap["ollama_ready"], "model": ix.EMBED_MODEL, "cutoff_ms": int(ix.EMBED_CUTOFF_S * 1000),
+                       "error": snap["ollama_error"]},
+            "allowlist": ix.root_status(),
+            "pending_captures_active": snap["pending_captures_active"],
+            "retractions": snap["retractions"],
+            "sessions_stored": snap["sessions_stored"],
+            "state_dir": str(ix.STATE_DIR)}
+
+
+# ---------------------------------------------------------------- HTTP
+
+class FastHTTPServer(ThreadingHTTPServer):
+    request_queue_size = 32
+    allow_reuse_address = True
+
+
+class H(BaseHTTPRequestHandler):
+    server_version = "ReachyMemory/1"
+
+    def log_message(self, fmt, *args):  # quiet default logging
+        pass
+
+    def _send(self, code: int, obj: dict) -> None:
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _guard(self) -> bool:
+        if not allowed(self.client_address[0]):
+            self._send(403, {"ok": False, "error": "forbidden"})
+            return False
+        return True
+
+    def _body(self) -> bytes:
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > MAX_BODY:
+            raise ValueError("body too large")
+        return self.rfile.read(n) if n else b""
+
+    def do_GET(self):
+        if not self._guard():
+            return
+        u = urlparse(self.path)
+        t0 = time.perf_counter()
+        try:
+            if u.path == "/health":
+                out = do_health()
+            elif u.path == "/brief":
+                out = ix.build_brief()
+            elif u.path == "/allowlist/check":
+                p = (parse_qs(u.query).get("path") or [""])[0]
+                out = ix.check_path_allowed(p)
+            else:
+                self._send(404, {"ok": False, "error": "not found"})
+                return
+            out["server_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+            self._send(200, out)
+        except Exception as e:  # noqa: BLE001
+            log("GET " + u.path + " error: " + traceback.format_exc()[-800:])
+            self._send(500, {"ok": False, "error": type(e).__name__})
+
+    def do_POST(self):
+        if not self._guard():
+            return
+        u = urlparse(self.path)
+        try:
+            raw = self._body()
+            if u.path == "/sessions":
+                code, out = do_sessions(raw, self.headers.get("Content-Type", ""))
+            else:
+                try:
+                    body = json.loads(raw.decode("utf-8") or "{}")
+                except json.JSONDecodeError:
+                    self._send(400, {"ok": False, "error": "invalid JSON"})
+                    return
+                if not isinstance(body, dict):
+                    self._send(400, {"ok": False, "error": "JSON object required"})
+                    return
+                if u.path == "/recall":
+                    q = body.get("query")
+                    if not isinstance(q, str) or not q.strip():
+                        self._send(400, {"ok": False, "error": "query must be a non-empty string"})
+                        return
+                    out = ix.search(q.strip()[:500], str(body.get("scope", "all")), body.get("limit", 3),
+                                    use_vectors=not bool(body.get("fts_only", False)))
+                    code = 200
+                elif u.path == "/capture":
+                    code, out = do_capture(body)
+                elif u.path == "/forget":
+                    code, out = do_forget(body)
+                else:
+                    self._send(404, {"ok": False, "error": "not found"})
+                    return
+            self._send(code, out)
+        except Exception as e:  # noqa: BLE001
+            log("POST " + u.path + " error: " + traceback.format_exc()[-800:])
+            self._send(500, {"ok": False, "error": type(e).__name__})
+
+
+def main() -> None:
+    ix.ensure_state_dirs()
+    t0 = time.perf_counter()
+    ix.ollama_ready(max_age=0.0)
+    st = ix.reindex()
+    log("initial index: " + json.dumps(st))
+    ix.start_background()
+    ip = lan_ip()
+    servers = []
+    for host in dict.fromkeys([ip, "127.0.0.1"]):
+        try:
+            servers.append(FastHTTPServer((host, PORT), H))
+        except OSError as e:
+            log("cannot bind " + host + ":" + str(PORT) + ": " + str(e))
+    if not servers:
+        sys.exit(1)
+    log("memory service listening on " + ", ".join(s.server_address[0] for s in servers) + " port " + str(PORT))
+    for s in servers[1:]:
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+    servers[0].serve_forever()
+
+
+if __name__ == "__main__":
+    main()

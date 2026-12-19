@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "reachy_wake_app"
+version = "0.1.0"
+description = "Offline 'Hey Reachy' wake and 'go to sleep' detection for Reachy Mini Wireless (openWakeWord)"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "onnxruntime",
+]
+keywords = ["reachy-mini-app"]
+
+[project.entry-points."reachy_mini_apps"]
+reachy_wake_app = "reachy_wake_app.main:ReachyWakeApp"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+reachy_wake_app = ["models/*", "vendor/openwakeword/*.py", "vendor/openwakeword/LICENSE", "vendor/openwakeword/resources/models/*.onnx"]

@@ -1,0 +1,18 @@
+# Example high-level configuration for render_templates.py and install scripts.
+# Copy to config.yaml (gitignored) and edit for your local environment.
+
+host:
+  home_dir: "/Users/your-username"
+  repo_dir: "/Users/your-username/reachy-desk-companion"
+  vault_dir: "/Users/your-username/reachy-vault"
+  lan_ip: "192.168.1.50"
+  memory_port: 8771
+  eink_port: 8770
+
+robot:
+  host: "reachy-mini.local"
+  user: "pollen"
+  profile: "desk_companion"
+  voice: "en-reachy_r"
+  wake_threshold: 0.8
+  auto_sleep_minutes: 5

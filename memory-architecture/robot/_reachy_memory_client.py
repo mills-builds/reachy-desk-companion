@@ -1,0 +1,233 @@
+"""_reachy_memory_client.py - shared client for Reachy's memory tools and hooks.
+
+Talks to the Mac memory service (launchd com.reachy.memory) at
+http://127.0.0.1:8771 over the home network. If the Mac is asleep or
+unreachable, writes are queued locally in
+~/.local/share/reachy_mini_conversation_app/pending_sync/ and replayed on the
+next wake or sleep. The leading underscore keeps this module from being loaded
+as a tool by the external tools directory.
+
+Standard library only (Python 3.12 on Reachy).
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import re
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+
+SERVICE_URL = (os.environ.get("REACHY_MEMORY_URL") or os.environ.get("REACHY_MEMORY_SERVICE") or "http://127.0.0.1:8771").rstrip("/")
+TOOL_TIMEOUT_S = float(os.environ.get("REACHY_MEMORY_TOOL_TIMEOUT_S", "1.5"))
+BRIEF_TIMEOUT_S = float(os.environ.get("REACHY_MEMORY_BRIEF_TIMEOUT_S", "0.2"))
+SYNC_TIMEOUT_S = 4.0
+
+DATA_DIR = Path(os.environ.get(
+    "REACHY_MEMORY_ROBOT_DIR",
+    str(Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share"))) / "reachy_mini_conversation_app"),
+))
+PENDING_SYNC_DIR = DATA_DIR / "pending_sync"
+SESSIONS_DIR = DATA_DIR / "sessions"
+BRIEF_CACHE = DATA_DIR / "wake_brief_cache.md"
+
+_sync_lock = threading.Lock()
+
+
+def now_iso() -> str:
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _ensure_dirs() -> None:
+    PENDING_SYNC_DIR.mkdir(parents=True, exist_ok=True)
+    SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def request(method: str, path: str, payload=None, timeout: float = TOOL_TIMEOUT_S):
+    """Return (status, json) or raise OSError/URLError on network failure."""
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(SERVICE_URL + path, data=data, method=method,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read().decode("utf-8") or "{}")
+    except urllib.error.HTTPError as e:
+        try:
+            body = json.loads(e.read().decode("utf-8") or "{}")
+        except Exception:  # noqa: BLE001
+            body = {"ok": False, "error": "HTTP " + str(e.code)}
+        return e.code, body
+
+
+# ------------------------------------------------------------------ offline queue
+
+def queue_offline(kind: str, payload: dict) -> str:
+    _ensure_dirs()
+    qid = kind + "_" + dt.datetime.now().strftime("%Y%m%d%H%M%S") + "_" + uuid.uuid4().hex[:6]
+    rec = {"kind": kind, "queued_at": now_iso(), "payload": payload}
+    tmp = PENDING_SYNC_DIR / (qid + ".tmp")
+    tmp.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, PENDING_SYNC_DIR / (qid + ".json"))
+    return qid
+
+
+def _post_session_file(path: Path, timeout: float) -> bool:
+    body = path.read_bytes()
+    req = urllib.request.Request(SERVICE_URL + "/sessions", data=body, method="POST",
+                                 headers={"Content-Type": "application/x-ndjson"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return 200 <= r.status < 300
+    except urllib.error.HTTPError as e:
+        # 4xx means the file will never be accepted; drop it rather than retry forever.
+        return 400 <= e.code < 500
+    except (urllib.error.URLError, OSError):
+        return False
+
+
+def sync_pending(timeout: float = SYNC_TIMEOUT_S) -> dict:
+    """Replay queued captures/forgets and upload finished session files. Safe to call often."""
+    stats = {"queued_sent": 0, "queued_left": 0, "sessions_sent": 0, "sessions_left": 0}
+    if not _sync_lock.acquire(blocking=False):
+        stats["busy"] = True
+        return stats
+    try:
+        _ensure_dirs()
+        for p in sorted(PENDING_SYNC_DIR.glob("*.json")):
+            try:
+                rec = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                p.unlink(missing_ok=True)
+                continue
+            path = {"capture": "/capture", "forget": "/forget"}.get(rec.get("kind"))
+            if path is None:
+                p.unlink(missing_ok=True)
+                continue
+            payload = dict(rec.get("payload") or {})
+            payload.setdefault("client_id", p.stem)
+            try:
+                status, _ = request("POST", path, payload, timeout=timeout)
+            except (urllib.error.URLError, OSError):
+                break  # Mac still unreachable
+            if status < 500:
+                p.unlink(missing_ok=True)
+                stats["queued_sent"] += 1
+        stats["queued_left"] = len(list(PENDING_SYNC_DIR.glob("*.json")))
+        for p in sorted(SESSIONS_DIR.glob("*.done.jsonl")):
+            if _post_session_file(p, timeout):
+                p.unlink(missing_ok=True)
+                stats["sessions_sent"] += 1
+            else:
+                break
+        stats["sessions_left"] = len(list(SESSIONS_DIR.glob("*.done.jsonl")))
+        return stats
+    finally:
+        _sync_lock.release()
+
+
+def sync_in_background() -> None:
+    threading.Thread(target=sync_pending, daemon=True, name="reachy-memory-sync").start()
+
+
+# ------------------------------------------------------------------ transcript sink
+
+_TOOL_NOISE = re.compile(r"Used tool |^\{.*\}$", re.S)
+
+
+class TranscriptSink:
+    """Appends final transcript turns to sessions/<session_id>.jsonl (one file per app run)."""
+
+    def __init__(self) -> None:
+        self.session_id = "reachy_" + dt.datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:4]
+        self.path = SESSIONS_DIR / (self.session_id + ".jsonl")
+        self.started_at = now_iso()
+        self._lock = threading.Lock()
+        self._closed = False
+        self.turns = 0
+
+    def record(self, role: str, text: str) -> None:
+        if self._closed or not isinstance(text, str) or not text.strip():
+            return
+        try:
+            _ensure_dirs()
+            line = json.dumps({"ts": now_iso(), "role": role, "text": text}, ensure_ascii=False) + "\n"
+            with self._lock:
+                new = not self.path.exists()
+                with open(self.path, "a", encoding="utf-8") as f:
+                    if new:
+                        f.write(json.dumps({"type": "session", "session_id": self.session_id,
+                                            "started_at": self.started_at}) + "\n")
+                    f.write(line)
+                self.turns += 1
+        except OSError:
+            pass
+
+    def finish(self) -> None:
+        """Mark this session complete (rename to *.done.jsonl) and upload in the background."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                if self.path.exists():
+                    os.replace(self.path, SESSIONS_DIR / (self.session_id + ".done.jsonl"))
+            except OSError:
+                pass
+        sync_in_background()
+
+
+_sink = None
+_sink_lock = threading.Lock()
+
+
+def sink() -> TranscriptSink:
+    global _sink
+    with _sink_lock:
+        if _sink is None or _sink._closed:
+            _sink = TranscriptSink()
+        return _sink
+
+
+def recover_unfinished_sessions() -> None:
+    """A previous run that crashed left <id>.jsonl behind; mark it done so it uploads."""
+    try:
+        _ensure_dirs()
+        for p in SESSIONS_DIR.glob("*.jsonl"):
+            if p.name.endswith(".done.jsonl"):
+                continue
+            if _sink is not None and p == _sink.path:
+                continue
+            os.replace(p, p.with_name(p.stem + ".done.jsonl"))
+    except OSError:
+        pass
+
+
+# ------------------------------------------------------------------ wake brief
+
+def fetch_brief(timeout: float = BRIEF_TIMEOUT_S):
+    """Fetch Tier 1 brief with a short timeout; cache it. Fall back to the cached copy."""
+    try:
+        status, body = request("GET", "/brief", timeout=timeout)
+        if status == 200 and isinstance(body.get("brief"), str) and body["brief"].strip():
+            brief = body["brief"].strip()
+            try:
+                _ensure_dirs()
+                tmp = BRIEF_CACHE.with_suffix(".tmp")
+                tmp.write_text(brief, encoding="utf-8")
+                os.replace(tmp, BRIEF_CACHE)
+            except OSError:
+                pass
+            return brief, "live"
+    except (urllib.error.URLError, OSError, ValueError):
+        pass
+    try:
+        cached = BRIEF_CACHE.read_text(encoding="utf-8").strip()
+        if cached:
+            return cached, "cache"
+    except OSError:
+        pass
+    return "", "none"

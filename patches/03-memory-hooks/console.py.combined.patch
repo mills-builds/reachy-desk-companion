@@ -1,0 +1,154 @@
+--- a/console.py
++++ b/console.py
+@@ -31,12 +31,12 @@
+     get_default_voice,
+     get_hf_session_url,
+     set_custom_profile,
+-    get_available_voices,
+     get_hf_direct_ws_url,
+     build_hf_direct_ws_url,
+     has_hf_realtime_target,
+     parse_hf_direct_target,
+     normalize_gestures_level,
++    refresh_available_voices,
+     get_hf_connection_selection,
+     refresh_runtime_config_from_env,
+ )
+@@ -46,6 +46,7 @@
+ from reachy_mini_conversation_app.memory_routes import register_memory_methods
+ from reachy_mini_conversation_app.profile_store import canonical_profile_name
+ from reachy_mini_conversation_app.vision_routes import register_vision_methods
++from reachy_mini_conversation_app.voice_catalog import REACHY_VOICE
+ from reachy_mini_conversation_app.profile_voices import write_profile_voice_override
+ from reachy_mini_conversation_app.settings_store import (
+     AppSettings,
+@@ -155,6 +156,7 @@
+         self._playback_flush_lock = asyncio.Lock()
+         self._playback_clock = 0.0  # monotonic end of audio pushed to the SDK
+         self._restart_requested = asyncio.Event()
++        self._resume_robotic: tuple[str, str] | None = None
+         self._tasks: List[asyncio.Task[None]] = []
+         self._handler_factory = handler_factory
+         self._settings_app: Optional[FastAPI] = settings_app
+@@ -185,11 +187,15 @@
+         self._rfid_controller: Optional[RfidController] = None
+         self._startup_accessory_personality = startup_accessory_personality
+         self._install_handler(handler)
++        _reachy_memory_startup()  # reachy-memory hook
+ 
+     def _install_handler(self, handler: ConversationHandler) -> None:
+         """Set the active handler and wire LocalStream-owned helpers into it."""
+         self.handler = handler
+         self.handler._clear_queue = self.clear_audio_queue
++        deps = getattr(handler, "deps", None)
++        if deps is not None:
++            deps.handler = handler
+         self._inject_rfid_into_handler()
+         self._attach_observers_to_handler()
+ 
+@@ -222,6 +228,7 @@
+         params: dict[str, object] = {"role": role, "text": text, "final": final}
+         if final:
+             self._publish_conversation_event("conversation.transcript", params)
++            _reachy_memory_record(role, text)  # reachy-memory hook
+         elif self._rpc is not None:
+             self._rpc.broadcast_threadsafe("conversation.transcript", params)
+ 
+@@ -360,6 +367,12 @@
+     async def request_backend_restart(self, reason: str) -> None:
+         """Ask the startup loop to rebuild the backend and stop the current handler."""
+         self._set_backend_connection_state("connecting")
++        # Apply voice is temporary. Carry Robotic through a language reconnect without saving it.
++        self._resume_robotic = None
++        if reason == "language_changed":
++            voice = self.get_current_voice()
++            if REACHY_VOICE.fullmatch(voice):
++                self._resume_robotic = (canonical_profile_name(config.REACHY_MINI_CUSTOM_PROFILE), voice)
+         self._restart_requested.set()
+         await self._shutdown_active_handler()
+ 
+@@ -561,7 +574,7 @@
+ 
+     async def get_available_voices(self) -> list[str]:
+         """Return the voices available for the Hugging Face backend."""
+-        return get_available_voices()
++        return await refresh_available_voices()
+ 
+     def get_current_voice(self) -> str:
+         """Return the active personality's voice, read from the live handler."""
+@@ -907,7 +920,10 @@
+                     continue
+                 self._restart_requested.clear()
+                 try:
+-                    self._build_handler_for_current_backend()
++                    handler = self._build_handler_for_current_backend()
++                    resume, self._resume_robotic = self._resume_robotic, None
++                    if resume and resume[0] == canonical_profile_name(config.REACHY_MINI_CUSTOM_PROFILE):
++                        await handler.change_voice(resume[1])
+                 except Exception as e:
+                     self._set_backend_connection_state("disconnected", e)
+                     logger.warning(
+@@ -1042,6 +1058,7 @@
+         - Cancels all pending async tasks (openai-handler, record-loop, play-loop)
+         """
+         logger.info("Stopping LocalStream...")
++        _reachy_memory_finish()  # reachy-memory hook
+ 
+         # Stop media pipelines FIRST before cancelling async tasks
+         # This ensures clean shutdown before PortAudio cleanup
+@@ -1247,3 +1264,55 @@
+                 logger.debug("Ignoring output type=%s", type(handler_output).__name__)
+ 
+             await asyncio.sleep(0)  # yield to event loop
++
++
++# --- reachy-memory hook helpers (added by patch_reachy_memory.py) ---
++def _reachy_memory_client():
++    import sys
++    import importlib.util as _ilu
++    import os as _os
++    from pathlib import Path as _P
++    mod = sys.modules.get("reachy_memory_client")
++    if mod is not None:
++        return mod
++    tools_dir = _os.environ.get("REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY")
++    candidates = ([_P(tools_dir)] if tools_dir else []) + [
++        _P.home() / "reachy_brains" / "external_tools",
++    ]
++    for d in candidates:
++        f = d / "_reachy_memory_client.py"
++        if f.is_file():
++            spec = _ilu.spec_from_file_location("reachy_memory_client", f)
++            mod = _ilu.module_from_spec(spec)
++            sys.modules["reachy_memory_client"] = mod
++            spec.loader.exec_module(mod)
++            return mod
++    return None
++
++
++def _reachy_memory_record(role, text) -> None:
++    try:
++        mod = _reachy_memory_client()
++        if mod is not None:
++            mod.sink().record(role, text)
++    except Exception:
++        logger.debug("reachy-memory: transcript record failed", exc_info=True)
++
++
++def _reachy_memory_finish() -> None:
++    try:
++        mod = _reachy_memory_client()
++        if mod is not None and mod._sink is not None:
++            mod.sink().finish()
++    except Exception:
++        logger.debug("reachy-memory: session finish failed", exc_info=True)
++
++
++def _reachy_memory_startup() -> None:
++    try:
++        mod = _reachy_memory_client()
++        if mod is not None:
++            mod.recover_unfinished_sessions()
++            mod.sync_in_background()
++    except Exception:
++        logger.debug("reachy-memory: startup sync failed", exc_info=True)
