@@ -20,7 +20,12 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 TIMER_LOCK_PATH = "/tmp/reachy_active_timers.json"
-EINK_URL = os.environ.get("REACHY_EINK_URL", "http://127.0.0.1:8770/screen")
+def _resolve_eink_url() -> str:
+    raw = (os.environ.get("REACHY_EINK_URL") or os.environ.get("REACHY_EINK_SERVICE") or "http://127.0.0.1:8770/screen").strip().rstrip("/")
+    return raw if raw.endswith("/screen") else f"{raw}/screen"
+
+
+EINK_URL = _resolve_eink_url()
 
 
 def _pid_alive(pid: int) -> bool:
@@ -168,8 +173,8 @@ class TimerManager:
         except Exception as exc:
             logger.debug("Could not refresh handler activity: %s", exc)
 
-    async def _post_eink(self, payload: dict[str, Any]) -> None:
-        def _send() -> None:
+    async def _post_eink(self, payload: dict[str, Any]) -> dict[str, Any] | None:
+        def _send() -> dict[str, Any]:
             data = json.dumps(payload).encode("utf-8")
             req = urllib.request.Request(
                 EINK_URL,
@@ -178,12 +183,17 @@ class TimerManager:
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=20) as resp:
-                resp.read()
+                raw = resp.read().decode("utf-8", errors="replace")
+                return json.loads(raw) if raw.strip() else {}
 
         try:
-            await asyncio.to_thread(_send)
+            res = await asyncio.to_thread(_send)
+            if isinstance(res, dict) and (not res.get("ok") or not res.get("sent")):
+                logger.warning("E-ink timer sync not confirmed: %s", res)
+            return res
         except Exception as exc:
             logger.warning("Best-effort e-ink timer sync failed: %s", exc)
+            return None
 
     async def set_timer(
         self,
@@ -217,6 +227,8 @@ class TimerManager:
                 self._post_eink(
                     {
                         "action": "timer",
+                        "timer_id": tid,
+                        "ends_at": ends_at,
                         "minutes": round(float(duration_seconds) / 60.0, 4),
                         "label": "Timer" if clean_label.lower() == "timer" else clean_label,
                     }
@@ -320,15 +332,32 @@ class TimerManager:
                 if label and label.strip().lower() not in e.label.lower():
                     continue
                 targets.append(e)
+            any_screen = False
             for e in targets:
                 self._timers.pop(e.timer_id, None)
+                if e.show_on_screen:
+                    any_screen = True
                 if e.task is not None and not e.task.done():
                     e.task.cancel()
                 cancelled.append({"timer_id": e.timer_id, "label": e.label})
+            remaining_screen = [
+                {"timer_id": e.timer_id, "label": e.label, "ends_at": e.ends_at}
+                for e in self._timers.values()
+                if e.show_on_screen
+            ]
         self._sync_lock_file()
         still_active = self.list_timers()
         if not still_active:
             self._refresh_activity(deps, "timers_cleared")
+        if any_screen:
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(
+                    self._post_eink({"action": "sync_timers", "timers": remaining_screen}),
+                    name="reachy-timer-eink-cancel-sync",
+                )
+            except RuntimeError:
+                pass
         logger.info("Cancelled %d timer(s); %d still active", len(cancelled), len(still_active))
         return {
             "status": "cancelled" if cancelled else "none_matched",

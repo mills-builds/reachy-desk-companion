@@ -5,8 +5,8 @@ After=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=__REPO_DIR__/eink-companion/host
-# Uncomment and set your serial device if auto-detection is not used:
-# Environment=EINK_PORT=/dev/ttyACM0
+Environment=EINK_SERVICE_PORT=__EINK_PORT__
+Environment=EINK_PORT=__EINK_SERIAL_PORT__
 ExecStart=__REPO_DIR__/eink-companion/host/.venv/bin/python __REPO_DIR__/eink-companion/host/display_service.py
 Restart=on-failure
 RestartSec=5

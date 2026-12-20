@@ -9,6 +9,11 @@
     <string>__REPO_DIR__/eink-companion/host/display_service.py</string>
   </array>
   <key>WorkingDirectory</key><string>__REPO_DIR__/eink-companion/host</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>EINK_SERVICE_PORT</key><string>__EINK_PORT__</string>
+    <key>EINK_PORT</key><string>__EINK_SERIAL_PORT__</string>
+  </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>10</integer>

@@ -32,7 +32,7 @@ _LAST_STORY_READ_S = 0.0
 ACTIONS = [
     "show_list", "set_list", "add_item", "check_off", "remove_item", "clear_list",
     "draw", "post_note", "show_notes", "clear_notes",
-    "set_timer", "remind", "show_timers", "cancel_timers", "day_glance",
+    "set_timer", "remind", "show_timers", "cancel_timers", "day_glance", "show_steps",
     "flashcard", "flashcard_answer", "next_card", "story", "next_scene", "portrait", "idle_clock",
     "clear_screen", "save_tomorrow_list", "utterance",
 ]
@@ -91,6 +91,9 @@ class Screen(Tool):
             "minutes": {"type": "number", "description": "Timer length in minutes."},
             "label": {"type": "string", "description": "Timer label."},
             "at": {"type": "string", "description": "Reminder time, e.g. 4 pm."},
+            "title": {"type": "string", "description": "Heading for show_steps."},
+            "steps": {"type": "array", "items": {"type": "string"}, "description": "Numbered procedure steps for show_steps (non-destructive; does not overwrite Today list)."},
+            "force": {"type": "boolean", "description": "Force a full panel refresh even if the frame CRC matches the last sent frame."},
             "user_words": {"type": "string", "description": "the owner's complete spoken sentence."},
         },
         "required": ["action"],
@@ -147,7 +150,7 @@ class Screen(Tool):
             payload = {"utterance": words}
         else:
             payload = {"action": MAP.get(action, action)}
-            for k in ("list", "item", "items", "subject", "step", "scene", "text", "minutes", "label", "at"):
+            for k in ("list", "item", "items", "subject", "step", "steps", "title", "scene", "text", "minutes", "label", "at", "force"):
                 if kwargs.get(k) not in (None, ""):
                     payload[k] = kwargs[k]
             if words:
@@ -165,6 +168,18 @@ class Screen(Tool):
 
         try:
             res = await asyncio.to_thread(_post, "/screen", payload)
+        except urllib.error.HTTPError as exc:
+            try:
+                body = json.loads(exc.read().decode("utf-8", errors="replace"))
+            except Exception:
+                body = {}
+            err_msg = body.get("error") or f"HTTP {exc.code}"
+            logger.warning("screen service returned HTTP %s: %s", exc.code, err_msg)
+            return {
+                "error": f"display service error ({exc.code}): {err_msg}",
+                "shown": False,
+                "say": body.get("say") or "I couldn't put that on the screen.",
+            }
         except (urllib.error.URLError, OSError, ValueError) as exc:
             logger.warning("screen service unreachable: %s", exc)
             return {"error": f"display service on the Mac not reachable: {type(exc).__name__}",
@@ -207,6 +222,6 @@ class Screen(Tool):
                 out["instruction"] = "The screen did not confirm the refresh. Tell the owner briefly and do not read ahead."
         if not res.get("ok"):
             out["error"] = res.get("error", "screen request failed")
-        elif not shown and res.get("action", {}).get("action") != "save_tomorrow":
+        elif not shown and (res.get("preview") or res.get("frame_crc")) and res.get("action", {}).get("action") != "save_tomorrow":
             out["warning"] = "rendered but the board did not confirm the refresh"
         return out

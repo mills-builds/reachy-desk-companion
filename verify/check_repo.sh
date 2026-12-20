@@ -35,6 +35,9 @@ PY
 echo "==> Running memory-architecture end-to-end tests (unittest, offline)"
 (cd "$REPO" && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest verify/test_memory_architecture.py)
 
+echo "==> Running eink-companion & timer contract tests (unittest, offline)"
+(cd "$REPO" && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest verify/test_eink_companion.py)
+
 echo "==> Checking required top-level files"
 for req in README.md AGENTS.md INSTALL.md VERIFY.md LICENSE NOTICE THIRD_PARTY.md .env.example config.example.yaml; do
   [ -f "$REPO/$req" ] || { echo "MISSING: $req" >&2; exit 1; }

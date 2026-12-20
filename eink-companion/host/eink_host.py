@@ -15,12 +15,27 @@ Usage (from this folder):
   .venv/bin/python eink_host.py clear
   add --dry-run to render previews only, without touching the board
 """
-import argparse, datetime, json, os, sys, time, zlib
+import argparse, datetime, glob, json, os, sys, time, zlib
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 W, H = 800, 480
 FRAME_BYTES = W * H // 8
 PORT = os.environ.get("EINK_PORT", "")
+
+
+def detect_port(explicit=""):
+    """Return explicit/EINK_PORT serial path, or auto-detect a USB CDC board port."""
+    port = (explicit or os.environ.get("EINK_PORT") or PORT or "").strip()
+    if port:
+        return port
+    for pattern in ("/dev/cu.usbmodem*", "/dev/ttyACM*", "/dev/ttyUSB*"):
+        matches = sorted(glob.glob(pattern))
+        if matches:
+            return matches[0]
+    raise RuntimeError(
+        "No e-ink USB serial port configured or detected. "
+        "Set EINK_PORT (e.g. /dev/cu.usbmodemXXXX or /dev/ttyACM0)."
+    )
 HERE = os.path.dirname(os.path.abspath(__file__))
 PREVIEW_DIR = os.path.normpath(os.path.join(HERE, "..", "..", "previews"))
 FONT_SEARCH_DIRS = [
@@ -174,7 +189,9 @@ def render_image(path, dither=False):
     src = ImageOps.contain(src, (W, H))
     img = Image.new("L", (W, H), 255)
     img.paste(src, ((W - src.width) // 2, (H - src.height) // 2))
-    if not dither:
+    if dither:
+        img = img.convert("1", dither=Image.Dither.FLOYDSTEINBERG).convert("L")
+    else:
         img = img.point(lambda v: 255 if v >= 128 else 0)
     return img
 
@@ -197,12 +214,13 @@ def save_preview(data, name):
 
 # ---------------------------------------------------------------- serial
 class Board:
-    def __init__(self, port=PORT, log=None):
+    def __init__(self, port="", log=None):
         import serial
         self.s = serial.Serial()
-        self.s.port = port
+        self.s.port = detect_port(port)
         self.s.baudrate = 115200
         self.s.timeout = 0.5
+        self.s.write_timeout = 5.0
         self.s.dtr = False
         self.s.rts = False
         self.s.open()  # opening resets the C6 over native USB
@@ -307,11 +325,26 @@ def main():
 
     data, name = None, None
     if a.action == "today":
-        tasks = json.load(open(a.tasks or os.path.join(HERE, "tasks.json")))
+        src_path = a.tasks
+        if not src_path:
+            for cand in (
+                os.path.join(HERE, "tasks.json"),
+                os.environ.get("EINK_STATE", os.path.join(HERE, "state", "screen_state.json")),
+                os.path.join(HERE, "state.example", "screen_state.example.json"),
+            ):
+                if cand and os.path.exists(cand):
+                    src_path = cand
+                    break
+        if not src_path:
+            raise FileNotFoundError("No tasks file found; pass --tasks <file.json>")
+        with open(src_path) as f:
+            tasks = json.load(f)
         if isinstance(tasks, dict):
+            if "today" in tasks and isinstance(tasks["today"], dict):
+                tasks = tasks["today"]
             a.title = tasks.get("title", a.title)
             a.date = a.date or tasks.get("date")
-            tasks = tasks["tasks"]
+            tasks = tasks.get("tasks", tasks.get("items", []))
         data, _ = pack(render_today(tasks, a.title, a.date))
         name = "today_list"
     elif a.action == "draw":
@@ -328,22 +361,32 @@ def main():
     if a.dry_run:
         return
 
+    failed = False
     b = Board(a.port)
     try:
         if a.action == "ping":
-            b.cmd("INFO")
+            r = b.cmd("INFO")
+            failed = not r.startswith("OK")
         elif a.action == "clear":
-            b.cmd("CLEAR", timeout=30)
+            r = b.cmd("CLEAR", timeout=30)
+            failed = not r.startswith("OK")
         elif a.action == "primitives":
             for c in duck_primitives():
-                b.cmd(c, timeout=30)
+                r = b.cmd(c, timeout=30)
+                if not r.startswith("OK"):
+                    print("FAILED:", r)
+                    failed = True
+                    break
         else:
             r, crc = b.frame(data)
             if not r.startswith("OK FRAME") or f"crc={crc:08x}" not in r:
                 print("FAILED:", r)
+                failed = True
     finally:
         b.close()
         print("\n".join(b.log))
+    if failed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

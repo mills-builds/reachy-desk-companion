@@ -43,6 +43,7 @@ static unsigned char frame[FRAME_BYTES];
 static uint32_t refreshes = 0;
 static char line[512];
 static size_t lineLen = 0;
+static bool lineOverflow = false;
 
 static uint32_t crc32_buf(const unsigned char *d, size_t n) {
   uint32_t c = 0xFFFFFFFFu;
@@ -224,11 +225,18 @@ void loop() {
   while (Serial.available()) {
     char c = (char)Serial.read();
     if (c == '\n') {
-      line[lineLen] = 0;
-      handle_line(line);
+      if (lineOverflow) {
+        Serial.println("ERR LINE TOO LONG");
+        lineOverflow = false;
+      } else {
+        line[lineLen] = 0;
+        handle_line(line);
+      }
       lineLen = 0;
     } else if (lineLen < sizeof(line) - 1) {
       line[lineLen++] = c;
+    } else {
+      lineOverflow = true;
     }
   }
   delay(1);

@@ -12,7 +12,7 @@ panel through eink_host.Board.
 
 Without --send nothing is sent to the panel; a PNG preview is always written.
 """
-import argparse, base64, datetime, io, json, os, re, subprocess, sys, time, zlib
+import argparse, base64, datetime, io, json, os, re, shutil, subprocess, sys, tempfile, time, zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -54,23 +54,68 @@ STORY = {
 }
 
 
-def load_state():
-    try:
-        with open(STATE_PATH) as f:
-            st = json.load(f)
-    except (OSError, ValueError):
+class BoardTransferError(RuntimeError):
+    """Raised when the e-ink board rejects or fails to confirm a frame."""
+
+
+def _normalize_state(st):
+    if not isinstance(st, dict):
         st = {}
     for k, v in DEFAULT_STATE.items():
-        st.setdefault(k, json.loads(json.dumps(v)))
+        if k not in st or (isinstance(v, dict) and not isinstance(st[k], dict)) or (isinstance(v, list) and not isinstance(st[k], list)):
+            st[k] = json.loads(json.dumps(v))
+    today = st["today"]
+    if "tasks" not in today:
+        today["tasks"] = today.pop("items", []) if isinstance(today.get("items"), list) else []
+    if not isinstance(today.get("tasks"), list):
+        today["tasks"] = []
+    today.setdefault("title", "Today")
+    today.setdefault("date", None)
+    shop = st["shopping"]
+    if not isinstance(shop.get("items"), list):
+        shop["items"] = []
+    shop.setdefault("title", "Shopping list")
+    shop.setdefault("store", "Parts")
+    st["flash"].setdefault("index", 0)
+    st["flash"].setdefault("answer", False)
+    st["story"].setdefault("index", 0)
     return st
 
 
+def load_state():
+    st = {}
+    if os.path.exists(STATE_PATH):
+        try:
+            with open(STATE_PATH) as f:
+                st = json.load(f)
+        except ValueError:
+            try:
+                backup = f"{STATE_PATH}.corrupt.{int(time.time())}"
+                shutil.copy2(STATE_PATH, backup)
+            except OSError:
+                pass
+            st = {}
+        except OSError:
+            st = {}
+    return _normalize_state(st)
+
+
 def save_state(st):
-    os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
-    tmp = STATE_PATH + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(st, f, indent=2)
-    os.replace(tmp, STATE_PATH)
+    parent = os.path.dirname(os.path.abspath(STATE_PATH))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".screen_state.", suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(st, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, STATE_PATH)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _cap_first(s):
@@ -242,6 +287,8 @@ def parse_utterance(text, showing=None):
         return directed, {"action": "day"}
     # flashcards
     if m(r"\b(flash ?cards?|flashcard)\b"):
+        if m(r"\b(next|another)\b"):
+            return directed, {"action": "flash_next"}
         if m(r"\b(answer|flip|turn (it|the card) over|show the answer)\b"):
             return directed, {"action": "flash_answer"}
         return directed, {"action": "flash"}
@@ -292,20 +339,33 @@ def parse_utterance(text, showing=None):
 
 # ------------------------------------------------------------------ helpers
 def _match_item(items, phrase):
-    phrase = re.sub(r"\b(the|my|item|task|number)\b", " ", phrase.lower()).strip()
+    phrase = re.sub(r"\b(the|my|item|task|number)\b", " ", str(phrase or "").lower()).strip()
+    if not phrase:
+        return None
     n = _num(phrase)
     if n and 1 <= n <= len(items):
         return n - 1
-    best, score = None, 0
-    pw = set(re.findall(r"[a-z0-9']+", phrase))
-    for i, it in enumerate(items):
-        txt = (it["text"] if isinstance(it, dict) else str(it)).lower()
-        if phrase and phrase in txt:
+    texts = [(it["text"] if isinstance(it, dict) else str(it)).lower() for it in items]
+    for i, txt in enumerate(texts):
+        if txt == phrase:
             return i
+    substr_hits = [i for i, txt in enumerate(texts) if phrase in txt]
+    if len(substr_hits) == 1:
+        return substr_hits[0]
+    if len(substr_hits) > 1:
+        return None
+    pw = set(re.findall(r"[a-z0-9']+", phrase))
+    scored = []
+    for i, txt in enumerate(texts):
         s = len(pw & set(re.findall(r"[a-z0-9']+", txt)))
-        if s > score:
-            best, score = i, s
-    return best
+        if s > 0:
+            scored.append((s, i))
+    if not scored:
+        return None
+    scored.sort(reverse=True)
+    if len(scored) > 1 and scored[0][0] == scored[1][0]:
+        return None
+    return scored[0][1]
 
 
 def _list(st, which):
@@ -401,8 +461,11 @@ def render_action(st, a, ctx=None):
     if act in ("add", "check", "remove"):
         which = a.get("list", "today")
         items = _list(st, which)
+        raw_item = a.get("item")
+        if not isinstance(raw_item, str) or not raw_item.strip():
+            raise ValueError(f"action {act!r} requires a non-empty 'item'")
         if act == "add":
-            new_text = _cap_first(a["item"])
+            new_text = _cap_first(raw_item)
             new_key = _norm_key(new_text)
             existing = next((it for it in items if _norm_key(it["text"] if isinstance(it, dict) else it) == new_key), None)
             if existing is not None:
@@ -416,9 +479,9 @@ def render_action(st, a, ctx=None):
                 items.append({"text": new_text, "done": False})
                 reply = f"Added {new_text}."
         else:
-            i = _match_item(items, a["item"])
+            i = _match_item(items, raw_item)
             if i is None:
-                return None, "", f"I couldn't find {a['item']} on the list."
+                return None, "", f"I couldn't find {raw_item} on the list."
             if act == "check":
                 it = items[i]
                 if not isinstance(it, dict):
@@ -449,7 +512,10 @@ def render_action(st, a, ctx=None):
         return img, "02_drawing_" + re.sub(r"[^a-z0-9]+", "_", subj.lower()).strip("_"), f"Here's {article} {spoken}."
 
     if act == "note":
-        st["notes"].append({"text": _cap_first(a["text"]), "from": a.get("from", "the owner"),
+        raw_text = a.get("text")
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            raise ValueError("action 'note' requires a non-empty 'text'")
+        st["notes"].append({"text": _cap_first(raw_text), "from": a.get("from", "the owner"),
                             "when": datetime.datetime.now().strftime("%a %-I:%M %p")})
         st["showing"] = "notes"
         return screens.message_board(st["notes"]), "05_message_board", "Note posted."
@@ -460,20 +526,70 @@ def render_action(st, a, ctx=None):
         st["notes"] = []
         return screens.message_board(st["notes"]), "05_message_board", "Board cleared."
     if act == "timer":
-        mins = float(a.get("minutes", 5))
         _prune_timers(st, keep_recent_s=0)
-        ends = datetime.datetime.now() + datetime.timedelta(minutes=mins)
+        ends_at_raw = a.get("ends_at")
+        if ends_at_raw is not None:
+            if isinstance(ends_at_raw, (int, float)):
+                ends = datetime.datetime.fromtimestamp(float(ends_at_raw))
+            else:
+                ends = datetime.datetime.fromisoformat(str(ends_at_raw))
+            mins = max(0.0, (ends - datetime.datetime.now()).total_seconds() / 60.0)
+        else:
+            try:
+                mins = float(a.get("minutes", 5))
+            except (TypeError, ValueError) as exc:
+                raise ValueError("action 'timer' requires numeric 'minutes'") from exc
+            if mins <= 0 or mins > 1440:
+                raise ValueError("timer 'minutes' must be between 0 and 1440")
+            ends = datetime.datetime.now() + datetime.timedelta(minutes=mins)
         label = (a.get("label") or "Timer").strip()
         if label.lower() == "timer":
             label = "Timer"
-        st["timers"].append({"label": label, "ends": ends.isoformat(timespec="seconds")})
+        tid = a.get("timer_id")
+        if tid:
+            st["timers"] = [t for t in st["timers"] if t.get("timer_id") != tid]
+        entry = {"label": label, "ends": ends.isoformat(timespec="seconds")}
+        if tid:
+            entry["timer_id"] = str(tid)
+        st["timers"].append(entry)
         st["timers"].sort(key=lambda t: t["ends"])
         return render_action(st, {"action": "show_timers"}, ctx=ctx)[0:2] + (f"Timer set for {mins:g} minutes.",)
+    if act == "cancel_timer":
+        tid = a.get("timer_id")
+        lbl = (a.get("label") or "").strip().lower()
+        st["timers"] = [
+            t for t in st["timers"]
+            if not ((tid and t.get("timer_id") == str(tid)) or (lbl and lbl in str(t.get("label", "")).lower()))
+        ]
+        return render_action(st, {"action": "show_timers"}, ctx=ctx)[0:2] + ("Timer cancelled.",)
+    if act == "sync_timers":
+        incoming = a.get("timers") or []
+        synced = []
+        for item in incoming:
+            if not isinstance(item, dict):
+                continue
+            ends_raw = item.get("ends_at") or item.get("ends")
+            if ends_raw is None:
+                continue
+            if isinstance(ends_raw, (int, float)):
+                ends_iso = datetime.datetime.fromtimestamp(float(ends_raw)).isoformat(timespec="seconds")
+            else:
+                ends_iso = datetime.datetime.fromisoformat(str(ends_raw)).isoformat(timespec="seconds")
+            rec = {"label": (item.get("label") or "Timer").strip() or "Timer", "ends": ends_iso}
+            if item.get("timer_id"):
+                rec["timer_id"] = str(item["timer_id"])
+            synced.append(rec)
+        synced.sort(key=lambda t: t["ends"])
+        st["timers"] = synced
+        return render_action(st, {"action": "show_timers"}, ctx=ctx)[0:2] + ("Timers updated.",)
     if act == "cancel_timers":
         st["timers"] = []
         return render_action(st, {"action": "show_timers"}, ctx=ctx)[0:2] + ("Timers cancelled.",)
     if act == "remind":
-        rem_text = _cap_first(a["text"])
+        raw_rem = a.get("text")
+        if not isinstance(raw_rem, str) or not raw_rem.strip():
+            raise ValueError("action 'remind' requires a non-empty 'text'")
+        rem_text = _cap_first(raw_rem)
         rem_key = _norm_key(rem_text)
         rem_at = norm_time(a.get("at", ""))
         existing = next(
@@ -491,8 +607,13 @@ def render_action(st, a, ctx=None):
         return render_action(st, {"action": "show_timers"}, ctx=ctx)[0:2] + (reply,)
     if act == "show_timers":
         _prune_timers(st, keep_recent_s=60)
+        now_dt = datetime.datetime.now()
+        ordered = sorted(
+            st["timers"],
+            key=lambda t: (datetime.datetime.fromisoformat(t["ends"]) <= now_dt, t["ends"]),
+        )
         ts = []
-        for t in st["timers"]:
+        for t in ordered:
             rem, ends = _fmt_remaining(t["ends"])
             ts.append({"label": t["label"], "remaining": rem, "ends": ends})
         st["showing"] = "timers"
@@ -503,11 +624,65 @@ def render_action(st, a, ctx=None):
         return screens.day_glance(datetime.date.today().strftime("%A, %B %-d"), w, ctx.get("events", []),
                                   st["today"]["tasks"]), "07_day_at_a_glance", "Here's your day."
 
+    if act in ("flash", "flash_next", "flash_answer"):
+        fl = st.setdefault("flash", {"index": 0, "answer": False})
+        total = len(FLASHCARDS)
+        idx = int(fl.get("index", 0)) % total
+        if act == "flash_next":
+            idx = (idx + 1) % total
+            ans = False
+        elif act == "flash_answer":
+            ans = True
+        else:
+            ans = False
+        fl["index"] = idx
+        fl["answer"] = ans
+        st["showing"] = "flash"
+        card = FLASHCARDS[idx]
+        reply = card["answer"] if ans else "What is this?"
+        return screens.flashcard(card, answer=ans, index=idx + 1, total=total), f"09_flashcard_{idx + 1}_{'ans' if ans else 'q'}", reply
+    if act in ("story", "story_next"):
+        scenes = STORY["scenes"]
+        total = len(scenes)
+        cur = int(st.setdefault("story", {"index": 0}).get("index", 0))
+        if act == "story_next":
+            idx = min(total - 1, cur + 1)
+        elif a.get("scene") is not None:
+            try:
+                req_scene = int(a["scene"])
+            except (TypeError, ValueError) as exc:
+                raise ValueError("story 'scene' must be an integer") from exc
+            idx = max(0, min(total - 1, req_scene - 1))
+        else:
+            idx = 0
+        st["story"]["index"] = idx
+        st["showing"] = "story"
+        sc = scenes[idx]
+        ctx["story_meta"] = {
+            "scene": idx + 1,
+            "total": total,
+            "text": sc["text"],
+            "has_next": idx + 1 < total,
+            "is_last": idx + 1 >= total,
+        }
+        return screens.story_scene(sc, idx + 1, total, STORY["title"]), f"10_story_{idx + 1}", sc["text"]
+    if act == "show_steps":
+        steps = a.get("steps")
+        if isinstance(steps, str):
+            steps = [x.strip() for x in steps.split("\n") if x.strip()]
+        if not isinstance(steps, list) or not steps:
+            raise ValueError("action 'show_steps' requires a non-empty list of 'steps'")
+        title = a.get("title") or "Steps"
+        st["showing"] = "steps"
+        return screens.steps_card(title, steps), "08_steps", f"Here are the steps for {title}."
     if act == "portrait":
         st["showing"] = "portrait"
         b64 = a.get("image_b64")
         if b64:
-            raw = base64.b64decode(b64)
+            try:
+                raw = base64.b64decode(b64)
+            except Exception as exc:
+                raise ValueError("invalid base64 image data") from exc
             try:
                 os.makedirs(os.path.join(HERE, "state"), exist_ok=True)
                 with open(os.path.join(HERE, "state", "last_portrait.jpg"), "wb") as f:
@@ -517,9 +692,11 @@ def render_action(st, a, ctx=None):
             caption = a.get("caption") or "Live portrait"
             return screens.portrait(io.BytesIO(raw), caption=caption, mode=a.get("mode", "dither")), \
                 "11_portrait_live", "Here's your portrait."
-        src = a.get("path") or os.path.join(DATA, "portrait_src.png")
+        src = a.get("path") or os.environ.get("EINK_PORTRAIT_PATH") or os.path.join(DATA, "portrait_src.png")
         caption = a.get("caption") or "Reachy, in e-ink"
-        return screens.portrait(src, caption=caption, mode=a.get("mode", "dither")), "11_portrait", "Here's a portrait."
+        if src and os.path.exists(src):
+            return screens.portrait(src, caption=caption, mode=a.get("mode", "dither")), "11_portrait", "Here's a portrait."
+        return screens.portrait_fallback(caption=caption), "11_portrait", "Here's a portrait."
     if act == "idle":
         st["showing"] = "idle"
         return screens.idle_clock(quote=a.get("quote", "\"The best way to predict the future is to build it.\"")), \
@@ -537,8 +714,9 @@ def _safe_action(a):
     return out
 
 
-def handle(text=None, tool_args=None, send=False, preview_name=None, board=None):
-    st = load_state()
+def handle(text=None, tool_args=None, send=False, preview_name=None, board=None, persist=None, state=None):
+    st = state if state is not None else load_state()
+    should_persist = bool(send) if persist is None else bool(persist)
     directed = True
     if tool_args:
         a = dict(tool_args)
@@ -571,10 +749,12 @@ def handle(text=None, tool_args=None, send=False, preview_name=None, board=None)
                 finally:
                     if board is None:
                         b.close()
-                if result["sent"]:
-                    st["last_sent_crc"] = crc_hex
+                if not result["sent"]:
+                    raise BoardTransferError(f"board rejected frame: {r}")
+                st["last_sent_crc"] = crc_hex
                 st["last_refresh"] = time.time()
-    save_state(st)
+    if should_persist:
+        save_state(st)
     return result
 
 
@@ -604,8 +784,9 @@ def main():
     ap.add_argument("--preview")
     a = ap.parse_args()
     if a.demo:
+        demo_st = _normalize_state({})
         for u in DEMO:
-            r = handle(u, send=False)
+            r = handle(u, send=False, persist=False, state=demo_st)
             print(json.dumps({"heard": u, **{k: r[k] for k in ("action", "screen_directed", "say", "preview") if k in r}}))
         return
     r = handle(a.text, json.loads(a.tool) if a.tool else None, send=a.send, preview_name=a.preview)

@@ -1,9 +1,11 @@
 #!/bin/sh
 # Put today's saved list up on the e-ink screen every morning (launchd 06:30).
-LOG=__HOME__/.reachy-eink/logs/morning_list.log
+LOG="__HOME__/.reachy-eink/logs/morning_list.log"
 mkdir -p "$(dirname "$LOG")"
 echo "$(date '+%Y-%m-%d %H:%M:%S') morning_list" >> "$LOG"
-curl -sS --max-time 60 -X POST http://127.0.0.1:8770/screen \
+curl -fsS --max-time 60 -X POST "http://127.0.0.1:__EINK_PORT__/screen" \
   -H 'Content-Type: application/json' \
   -d '{"action":"morning"}' >> "$LOG" 2>&1
+rc=$?
 echo "" >> "$LOG"
+exit $rc

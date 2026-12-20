@@ -34,15 +34,34 @@ LAST_PATH = os.path.join(HERE, "state", "last_screen.json")
 FRAME_PATH = os.path.join(HERE, "state", "current_frame.bin")
 FRAME_META_PATH = os.path.join(HERE, "state", "current_frame.json")
 FRAME_BYTES = 48000
+MAX_BODY = 10 * 1024 * 1024
 LOCK = threading.Lock()
 LAST_STORY_DONE = 0.0
 LAST_PORTRAIT_DONE = 0.0
+LAST_PORTRAIT_KEY = None
 LAST_PORTRAIT_RES = None
 
 ACTIONS = ["show_list", "set_list", "add", "check", "remove", "clear_list", "draw", "note",
-           "show_notes", "clear_notes", "timer", "cancel_timers", "remind", "show_timers", "day",
+           "show_notes", "clear_notes", "timer", "cancel_timer", "sync_timers", "cancel_timers",
+           "remind", "show_timers", "day", "show_steps",
            "flash", "flash_next", "flash_answer", "story", "story_next", "portrait", "idle", "clear",
            "morning", "save_tomorrow"]
+
+
+def _parse_bool(val, default=True):
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("false", "0", "no", "off", ""):
+            return False
+        if low in ("true", "1", "yes", "on"):
+            return True
+    raise ValueError(f"invalid boolean value: {val!r}")
 
 
 def log(msg):
@@ -78,9 +97,17 @@ def _norm_items(items):
 
 def _remember(result, label):
     try:
+        prev_preview = None
+        if os.path.exists(LAST_PATH):
+            try:
+                with open(LAST_PATH) as pf:
+                    prev_preview = json.load(pf).get("preview")
+            except (OSError, ValueError):
+                prev_preview = None
+        os.makedirs(os.path.dirname(LAST_PATH), exist_ok=True)
         with open(LAST_PATH, "w") as f:
             json.dump({"at": datetime.datetime.now().isoformat(timespec="seconds"), "label": label,
-                       "preview": result.get("preview"), "sent": result.get("sent"),
+                       "preview": result.get("preview") or prev_preview, "sent": result.get("sent"),
                        "board_reply": result.get("board_reply")}, f, indent=2)
     except OSError:
         pass
@@ -138,22 +165,33 @@ def seed_frame():
         pass
 
 
+def _portrait_key(req):
+    if req.get("image_b64"):
+        return None
+    return (bool(req.get("self_portrait")), req.get("caption") or "", req.get("mode") or "dither", req.get("path") or "")
+
+
 def process(req, client, queued_at=None):
     """Run one screen request. Returns a JSON-able dict."""
-    global LAST_STORY_DONE, LAST_PORTRAIT_DONE, LAST_PORTRAIT_RES
-    send = bool(req.get("send", True))
+    global LAST_STORY_DONE, LAST_PORTRAIT_DONE, LAST_PORTRAIT_KEY, LAST_PORTRAIT_RES
+    try:
+        send = _parse_bool(req.get("send", True), default=True)
+    except ValueError as e:
+        return {"ok": False, "status_code": 400, "error": str(e)}
     st = sv.load_state()
     tool_args, text = None, None
     if req.get("action"):
         tool_args = {k: v for k, v in req.items() if k not in ("send", "utterance", "user_words")}
     elif req.get("utterance") or req.get("user_words"):
         text = req.get("utterance") or req.get("user_words")
-        # A spoken "tomorrow" list is saved for the morning without changing the screen now.
+        # A spoken "tomorrow" list is saved for the morning only when write intent is present.
         low = text.lower()
-        if "tomorrow" in low and "list" in low:
+        if ("tomorrow" in low and "list" in low
+                and (":" in text or any(w in low for w in ("save ", "set ", "add ", "put ", "list is ", "list are ", "for tomorrow")))
+                and not low.strip().startswith(("what", "show", "read"))):
             tool_args = {"action": "save_tomorrow", "text": text}
     else:
-        return {"ok": False, "error": "send 'utterance' or 'action'"}
+        return {"ok": False, "status_code": 400, "error": "send 'utterance' or 'action'"}
 
     act = (tool_args or {}).get("action")
     # tomorrow list: parse items from the utterance after "list" / ":"
@@ -166,7 +204,8 @@ def process(req, client, queued_at=None):
             import re
             items = [x.strip(" .") for x in re.split(r",|;|\band\b|\bthen\b", tail) if x.strip(" .")]
         st["tomorrow"] = {"items": _norm_items(items), "saved_at": datetime.datetime.now().isoformat(timespec="seconds")}
-        sv.save_state(st)
+        if send:
+            sv.save_state(st)
         res = {"ok": True, "action": {"action": "save_tomorrow"}, "sent": False,
                "say": f"Saved {len(st['tomorrow']['items'])} things for tomorrow morning.",
                "tomorrow": st["tomorrow"]["items"]}
@@ -179,7 +218,8 @@ def process(req, client, queued_at=None):
             st["today"]["tasks"] = _norm_items(tom["items"])
             st["tomorrow"] = {"items": []}
         st["today"]["date"] = datetime.date.today().strftime("%A, %B %-d")
-        sv.save_state(st)
+        if send:
+            sv.save_state(st)
         tool_args = {"action": "show_list", "list": "today"}
         text = None
 
@@ -192,7 +232,7 @@ def process(req, client, queued_at=None):
         if words:
             tool_args, text = None, words
         else:
-            return {"ok": False, "error": f"unknown action {tool_args.get('action')!r}", "actions": ACTIONS}
+            return {"ok": False, "status_code": 400, "error": f"unknown action {tool_args.get('action')!r}", "actions": ACTIONS}
 
     # Coalesce piled-up story_next requests that queued while a previous story refresh was in flight.
     coalesced = False
@@ -205,8 +245,10 @@ def process(req, client, queued_at=None):
         cur_scene = int(st.get("story", {}).get("index", 0)) + 1
         tool_args = {"action": "story", "scene": cur_scene}
         text = None
-    # Coalesce duplicate portrait requests that queued while an earlier portrait refresh was in flight.
-    if send and eff_act == "portrait" and queued_at is not None and queued_at < LAST_PORTRAIT_DONE and LAST_PORTRAIT_RES:
+    # Coalesce duplicate portrait requests that queued while an earlier matching portrait refresh was in flight.
+    pkey = _portrait_key(tool_args or {}) if eff_act == "portrait" else None
+    if (send and eff_act == "portrait" and pkey is not None and pkey == LAST_PORTRAIT_KEY
+            and queued_at is not None and queued_at < LAST_PORTRAIT_DONE and LAST_PORTRAIT_RES):
         res = dict(LAST_PORTRAIT_RES)
         res["skipped_refresh"] = True
         res["coalesced"] = True
@@ -216,13 +258,16 @@ def process(req, client, queued_at=None):
     last_err = None
     for attempt in range(3):
         try:
-            r = sv.handle(text, tool_args, send=send)
+            r = sv.handle(text, tool_args, send=send, state=st if act == "morning" and not send else None)
             last_err = None
             break
-        except Exception as e:  # noqa: BLE001  (serial port busy/unplugged, etc.)
+        except ValueError as e:
+            return {"ok": False, "status_code": 400, "error": str(e)}
+        except Exception as e:  # noqa: BLE001  (serial port busy/unplugged, board ERR CRC, etc.)
             last_err = f"{type(e).__name__}: {e}"
             log(f"{client} attempt {attempt + 1} failed: {last_err}")
-            time.sleep(2.5)
+            if attempt < 2:
+                time.sleep(2.5)
     if last_err:
         # USB serial failed (e.g. board unplugged and running on Wi-Fi). Render without sending and
         # publish the frame so the Wi-Fi board can fetch it on its next poll.
@@ -268,6 +313,7 @@ def process(req, client, queued_at=None):
         LAST_STORY_DONE = time.monotonic()
     if send and r["action"].get("action") == "portrait" and r.get("sent"):
         LAST_PORTRAIT_DONE = time.monotonic()
+        LAST_PORTRAIT_KEY = pkey
         LAST_PORTRAIT_RES = dict(res)
     log(f"{client} action={json.dumps(r['action'])} sent={r['sent']} skipped={bool(r.get('skipped_refresh'))} coalesced={coalesced} board={r.get('board_reply')}")
     _remember(res, json.dumps(r["action"]))
@@ -309,8 +355,10 @@ class H(BaseHTTPRequestHandler):
                              "tomorrow": st.get("tomorrow"), "last_screen": last, "frame": _read_meta()})
         elif self.path == "/preview":
             try:
-                p = json.load(open(LAST_PATH))["preview"]
-                data = open(p, "rb").read()
+                with open(LAST_PATH) as pf:
+                    p = json.load(pf)["preview"]
+                with open(p, "rb") as imgf:
+                    data = imgf.read()
             except (OSError, ValueError, KeyError, TypeError):
                 self._json(404, {"ok": False, "error": "no preview yet"})
                 return
@@ -352,7 +400,17 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802
         if not self._guard():
             return
-        n = int(self.headers.get("Content-Length", 0) or 0)
+        try:
+            n = int(self.headers.get("Content-Length", 0) or 0)
+        except ValueError:
+            self._json(400, {"ok": False, "error": "invalid Content-Length"})
+            return
+        if n < 0:
+            self._json(400, {"ok": False, "error": "invalid Content-Length"})
+            return
+        if n > MAX_BODY:
+            self._json(413, {"ok": False, "error": f"body exceeds {MAX_BODY} bytes"})
+            return
         raw = self.rfile.read(n) if n else b"{}"
         try:
             req = json.loads(raw or b"{}")
@@ -373,7 +431,8 @@ class H(BaseHTTPRequestHandler):
             except Exception as e:  # noqa: BLE001
                 log("error: " + traceback.format_exc())
                 res = {"ok": False, "error": f"{type(e).__name__}: {e}"}
-        self._json(200 if res.get("ok") else 500, res)
+        code = 200 if res.get("ok") else int(res.pop("status_code", 500))
+        self._json(code, res)
 
     def log_message(self, fmt, *args):
         pass

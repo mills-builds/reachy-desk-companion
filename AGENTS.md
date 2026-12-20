@@ -74,7 +74,7 @@ python3 scripts/render_templates.py --config config.yaml
    ```
 3. Compile & flash over USB-C:
    ```bash
-   arduino-cli compile --fqbn esp32:esp32:esp32c6:CDCOnBoot=cdc --output-dir eink-companion/firmware/build eink-companion/firmware
+   arduino-cli compile --fqbn esp32:esp32:esp32c6:CDCOnBoot=cdc --output-dir eink-companion/firmware/build eink-companion/firmware/epd_companion
    arduino-cli upload -p <SERIAL_PORT> --fqbn esp32:esp32:esp32c6:CDCOnBoot=cdc --input-dir eink-companion/firmware/build
    ```
 

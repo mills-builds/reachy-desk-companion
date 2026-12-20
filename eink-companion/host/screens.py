@@ -105,9 +105,16 @@ def _items(items):
 
 def checklist(d, items, top, bottom, x_box=44, numbered=False, max_row=64, size=36):
     items = _items(items)
-    n = max(1, len(items))
-    row_h = min(max_row, (bottom - top) // n)
-    size = min(size, row_h - 18)
+    avail_h = max(32, bottom - top)
+    min_row = 32
+    max_visible = max(1, avail_h // min_row)
+    overflow = 0
+    if len(items) > max_visible:
+        overflow = len(items) - max(1, max_visible - 1)
+        items = items[: max(1, max_visible - 1)]
+    n = max(1, len(items) + (1 if overflow else 0))
+    row_h = max(min_row, min(max_row, avail_h // n))
+    size = max(14, min(size, row_h - 16))
     y = top
     for i, (text, done) in enumerate(items):
         ft = font("regular", size)
@@ -116,7 +123,7 @@ def checklist(d, items, top, bottom, x_box=44, numbered=False, max_row=64, size=
             d.text((x_box, y + (row_h - size) // 2 - 6), f"{i + 1}.", font=fn, fill=0)
             tx = x_box + 52
         else:
-            box = min(34, row_h - 16)
+            box = max(14, min(34, row_h - 14))
             checkbox(d, x_box, y + (row_h - box) // 2 - 4, box, done)
             tx = x_box + 60
         avail = W - tx - 36
@@ -134,6 +141,10 @@ def checklist(d, items, top, bottom, x_box=44, numbered=False, max_row=64, size=
             if done:
                 my = ty + s * 0.62
                 d.line([tx, my, tx + d.textlength(text, font=ft), my], fill=0, width=3)
+        y += row_h
+    if overflow:
+        fo = font("italic", max(14, min(22, size)))
+        d.text((x_box + 60, y + 2), f"+ {overflow} more...", font=fo, fill=0)
         y += row_h
     return y
 
@@ -382,7 +393,7 @@ def timers(timers_, reminders=None, now=None):
             d.ellipse([44, y + 10, 60, y + 26], outline=0, width=3)
             d.text((76, y), (f"{at}   " if at else "") + text, font=fr, fill=0)
             y += 40
-    footer(d, "E-ink updates about every 7 s, so timers show minutes, not seconds")
+    footer(d, "Static e-ink snapshot — updates on timer start, cancel, or finish")
     return img
 
 
@@ -459,6 +470,12 @@ def flashcard(card, answer=False, index=None, total=None):
         d.polygon([(cx - 205, cy - 65), (cx - 270, cy - 50), (cx - 205, cy - 35)], outline=0, width=6)
         d.ellipse([cx - 160, cy - 85, cx - 140, cy - 65], fill=0)
         d.arc([cx - 90, cy - 10, cx + 60, cy + 80], start=200, end=380, fill=0, width=5)
+    elif art == "house":
+        d.rectangle([cx - 120, cy - 20, cx + 120, cy + 110], outline=0, width=6)
+        d.polygon([(cx - 145, cy - 15), (cx, cy - 120), (cx + 145, cy - 15)], outline=0, width=6)
+        d.rectangle([cx - 25, cy + 30, cx + 25, cy + 110], outline=0, width=6)
+        d.rectangle([cx - 95, cy + 10, cx - 45, cy + 55], outline=0, width=5)
+        d.rectangle([cx + 45, cy + 10, cx + 95, cy + 55], outline=0, width=5)
     elif art == "letter":
         pass
     if card.get("big"):
@@ -525,6 +542,42 @@ def drawing_boat():
 
 
 # ------------------------------------------------------------------ 11. portrait
+def steps_card(title, steps, subtitle="Steps"):
+    """Non-destructive numbered procedure view (used by show_steps / think_hard)."""
+    img, d = canvas()
+    header(d, title or "Steps", subtitle, h=88)
+    clean_steps = [str(s).strip() for s in (steps or []) if str(s).strip()]
+    if clean_steps:
+        checklist(d, clean_steps, 108, 434, numbered=True, max_row=56, size=28)
+    else:
+        d.text((44, 150), "No steps provided.", font=font("regular", 30), fill=0)
+    footer(d, f"{len(clean_steps)} step{'s' if len(clean_steps) != 1 else ''}", "Reachy guide")
+    return img
+
+
+def portrait_fallback(caption="Reachy, in e-ink"):
+    """Built-in vector Reachy self-portrait when no portrait_src.png asset is present."""
+    img, d = canvas()
+    cx, cy = W // 2, 225
+    # antennas
+    d.line([cx - 55, cy - 85, cx - 95, cy - 165], fill=0, width=7)
+    d.line([cx + 55, cy - 85, cx + 95, cy - 165], fill=0, width=7)
+    d.ellipse([cx - 108, cy - 178, cx - 82, cy - 152], fill=0)
+    d.ellipse([cx + 82, cy - 178, cx + 108, cy - 152], fill=0)
+    # head
+    d.rounded_rectangle([cx - 135, cy - 95, cx + 135, cy + 55], radius=45, outline=0, width=7)
+    # eyes
+    d.ellipse([cx - 88, cy - 58, cx - 18, cy + 12], outline=0, width=6)
+    d.ellipse([cx + 18, cy - 58, cx + 88, cy + 12], outline=0, width=6)
+    d.ellipse([cx - 63, cy - 33, cx - 43, cy - 13], fill=0)
+    d.ellipse([cx + 43, cy - 33, cx + 63, cy - 13], fill=0)
+    # neck + body
+    d.rectangle([cx - 28, cy + 55, cx + 28, cy + 92], outline=0, width=6)
+    d.rounded_rectangle([cx - 90, cy + 92, cx + 90, cy + 185], radius=36, outline=0, width=7)
+    _caption(d, caption)
+    return img
+
+
 def portrait(path, caption="Reachy, in e-ink", mode="dither"):
     src = Image.open(path).convert("L")
     # crop to the 800:480 aspect around the subject, then fit
