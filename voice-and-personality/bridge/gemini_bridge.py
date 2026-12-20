@@ -64,6 +64,14 @@ CAMERA_IMAGE_WAIT_S = float(os.environ.get("BRIDGE_CAMERA_IMAGE_WAIT_S", "3.0"))
 
 # Park-on-pause configuration (optional voice pause/resume)
 BUILD_ACTIVE_S = 0.0
+# Build-mode pause/park tuning (only used if build mode is activated).
+WAKE_LOG_FRESH_S = 90.0          # wake log older than this => wake app not listening
+PARK_MAX_WAIT_S = 20.0           # park anyway this long after the gate opened without a cue
+PARK_KEEPALIVE_S = 15.0          # keepalive cadence while parked
+RESUME_CONNECT_TIMEOUT_S = 15.0  # max time to reconnect Gemini on wake
+MAX_RESUME_FAILURES = 3          # stop keepalive after this many failed resumes
+BUILD_WAIT_CUE = "I'll pause here. Say hey Reachy when you're ready to continue."
+CUE_WORDS = ("pause", "hey reachy", "ready", "continue", "wait")
 ACK_WORDS = {"ok", "okay", "k", "thanks", "thank", "you", "got", "it", "sure", "cool", "great", "yep", "yeah", "yes",
              "alright", "all", "right", "will", "do", "on", "sounds", "good", "perfect", "nice", "hey", "reachy", "cheers"}
 
@@ -330,7 +338,9 @@ def build_resume_text(directory, fresh: bool = False) -> str | None:
 
 
 
-def read_build_state(directory: Path) -> dict[str, Any]:
+def read_build_state(directory: Path | None) -> dict[str, Any]:
+    if directory is None:  # no optional build guide configured: nothing to resume
+        return {}
     try:
         st = json.loads((directory / "state.json").read_text())
         return st if isinstance(st, dict) else {}
@@ -342,6 +352,8 @@ def write_build_mode(directory: Path, mode: str) -> None:
     """Set only the mode in state.json (the step stays); atomic so the Mac viewer never reads half a file."""
     import tempfile
 
+    if directory is None:
+        return
     st = read_build_state(directory)
     if not st:
         return

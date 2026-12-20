@@ -25,6 +25,7 @@ import re
 import secrets
 import socket
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -47,10 +48,11 @@ START = time.time()
 SECRET_RE = re.compile(
     r"(sk-[A-Za-z0-9]{20,}|xai-[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_|AKIA[0-9A-Z]{16}|"
     r"AIza[0-9A-Za-z_-]{30,}|xox[abprs]-|-----BEGIN [A-Z ]*PRIVATE KEY|"
-    r"(password|passwd|secret|api[_-]?key|token)\s*[:=]\s*\S{6,}|\b[0-9]{13,19}\b)", re.I)
+    r"(password|passwd|secret|api[_-]?key|token)\s*[:=]\s*\S{6,}|\b(?:[0-9][ -]?){13,19}\b)", re.I)
 SENSITIVE_WORDS = re.compile(r"\b(password|passcode|pin code|credit card|card number|cvv|social security|ssn)\b", re.I)
 
 _write_lock = threading.Lock()
+_session_lock = threading.Lock()
 
 
 def log(msg: str) -> None:
@@ -110,6 +112,16 @@ def do_capture(body: dict) -> tuple[int, dict]:
             if ix.norm(cap.get("fact", "")) == ix.norm(fact) or (client_id and cap.get("client_id") == client_id):
                 return 200, {"ok": True, "id": cap["id"], "duplicate": True, "fact": cap.get("fact"),
                              "index_ms": 0.0, "latency_ms": round((time.perf_counter() - t0) * 1000, 1)}
+        # Re-remembering something that was forgotten lifts the matching retraction queries,
+        # otherwise the new capture would be stored but stay suppressed in recall and the brief.
+        ret = ix.read_retracted()
+        nf = ix.norm(fact)
+        keep = [q for q in ret["queries"]
+                if not (ix.norm(q) and (ix.norm(q) in nf or nf in ix.norm(q)
+                                        or (ix.query_terms(q) and all(t in nf for t in ix.query_terms(q)))))]
+        if len(keep) != len(ret["queries"]):
+            ret["queries"] = keep
+            ix.write_retracted(ret)
         cid = new_id("cap")
         rec = {"type": "capture", "id": cid, "ts": ix.now_iso(), "fact": fact, "category": category,
                "pin_to_brief": pin, "source": source, "status": "active"}
@@ -130,8 +142,17 @@ def do_forget(body: dict) -> tuple[int, dict]:
     fid = body.get("id")
     if not fid and (not isinstance(query, str) or not query.strip()):
         return 400, {"ok": False, "error": "forget requires 'query' or 'id'"}
+    client_id = body.get("client_id")
     t0 = time.perf_counter()
     with _write_lock:
+        ret = ix.read_retracted()
+        if client_id:
+            for prev in ret["retractions"]:
+                if prev.get("client_id") == str(client_id)[:80]:
+                    return 200, {"ok": True, "retraction_id": prev["id"], "removed": [], "duplicate": True,
+                                 "queued_for_flush": True,
+                                 "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+                                 "say": "Okay, I'll forget that."}
         caps = ix.active_captures()
         if fid:
             matches = [c for c in caps if c["id"] == fid]
@@ -141,7 +162,6 @@ def do_forget(body: dict) -> tuple[int, dict]:
             matches = [c for c in caps if nq and nq in ix.norm(c.get("fact", ""))]
             if not matches and terms:
                 matches = [c for c in caps if all(t in ix.norm(c.get("fact", "")) for t in terms)]
-        ret = ix.read_retracted()
         rid = new_id("ret")
         removed = []
         for c in matches:
@@ -149,12 +169,19 @@ def do_forget(body: dict) -> tuple[int, dict]:
             if c["id"] not in ret["ids"]:
                 ret["ids"].append(c["id"])
             removed.append({"id": c["id"], "fact": c.get("fact")})
+        # Suppress by text too, so copies already written to the vault by the nightly flush
+        # (facts.md, episodic notes) stop coming back from recall. Id-only forgets use the fact text.
+        suppress = []
         if isinstance(query, str) and query.strip():
-            q = " ".join(query.split())[:200]
-            if q not in ret["queries"]:
+            suppress.append(" ".join(query.split())[:200])
+        suppress += [" ".join(str(c.get("fact", "")).split())[:200] for c in matches if c.get("fact")]
+        for q in suppress:
+            if q and q not in ret["queries"]:
                 ret["queries"].append(q)
         entry = {"id": rid, "ts": ix.now_iso(), "query": query if isinstance(query, str) else None,
                  "capture_ids": [c["id"] for c in matches], "exported": False, "queued_for_flush": True}
+        if client_id:
+            entry["client_id"] = str(client_id)[:80]
         ret["retractions"].append(entry)
         ix.write_retracted(ret)
         ix.live_index_captures()
@@ -174,38 +201,42 @@ def do_sessions(raw: bytes, ctype: str) -> tuple[int, dict]:
     turns: list[dict] = []
     sid = None
     meta: dict = {}
-    stripped = text.lstrip()
-    if stripped.startswith("{") and "\n" not in stripped.strip():
-        try:
-            obj = json.loads(stripped)
-        except json.JSONDecodeError:
-            return 400, {"ok": False, "error": "invalid JSON"}
+    stripped = text.strip()
+    if not stripped:
+        return 400, {"ok": False, "error": "empty session body"}
+    obj = None
+    try:
+        obj = json.loads(stripped)  # a single JSON document: an envelope, or one JSONL record
+    except json.JSONDecodeError:
+        obj = None
+    if isinstance(obj, dict) and isinstance(obj.get("turns"), list):
         sid = obj.get("session_id")
         turns = obj.get("turns") or []
-        meta = {k: v for k, v in obj.items() if k not in ("turns",)}
+        meta = {k: v for k, v in obj.items() if k != "turns"}
     else:
-        try:
-            obj = json.loads(stripped)
-            if isinstance(obj, dict) and "turns" in obj:
-                sid = obj.get("session_id")
-                turns = obj.get("turns") or []
-                meta = {k: v for k, v in obj.items() if k != "turns"}
-        except json.JSONDecodeError:
+        records = []
+        if obj is not None:
+            records = [obj]
+        else:
             for line in stripped.splitlines():
                 line = line.strip()
                 if not line:
                     continue
                 try:
-                    rec = json.loads(line)
+                    records.append(json.loads(line))
                 except json.JSONDecodeError:
-                    continue
-                if isinstance(rec, dict) and rec.get("type") == "session" and not sid:
+                    return 400, {"ok": False, "error": "invalid JSON/JSONL session body"}
+        if not records or not all(isinstance(r, dict) for r in records):
+            return 400, {"ok": False, "error": "session body must contain JSON objects"}
+        for rec in records:
+            if rec.get("type") == "session":
+                if not sid:
                     sid = rec.get("session_id")
-                    meta.update(rec)
-                elif isinstance(rec, dict):
-                    if not sid and rec.get("session_id"):
-                        sid = rec.get("session_id")
-                    turns.append(rec)
+                meta.update(rec)
+                continue
+            if not sid and rec.get("session_id"):
+                sid = rec.get("session_id")
+            turns.append(rec)
     if not sid:
         sid = "sess_" + dt.datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + secrets.token_hex(2)
     sid = str(sid)
@@ -222,14 +253,15 @@ def do_sessions(raw: bytes, ctype: str) -> tuple[int, dict]:
         clean.append({"ts": t.get("ts"), "role": role, "text": txt[:4000]})
     ix.ensure_state_dirs()
     path = ix.SESSIONS_DIR / (sid + ".jsonl")
-    tmp = path.with_suffix(".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(json.dumps({"type": "session", "session_id": sid, "received_at": ix.now_iso(),
-                            "started_at": meta.get("started_at"), "ended_at": meta.get("ended_at"),
-                            "turns": len(clean)}, ensure_ascii=False) + "\n")
-        for t in clean:
-            f.write(json.dumps(t, ensure_ascii=False) + "\n")
-    os.replace(tmp, path)
+    with _session_lock:
+        fd, tmp_name = tempfile.mkstemp(prefix=sid + ".", suffix=".tmp", dir=str(ix.SESSIONS_DIR))
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "session", "session_id": sid, "received_at": ix.now_iso(),
+                                "started_at": meta.get("started_at"), "ended_at": meta.get("ended_at"),
+                                "turns": len(clean)}, ensure_ascii=False) + "\n")
+            for t in clean:
+                f.write(json.dumps(t, ensure_ascii=False) + "\n")
+        os.replace(tmp_name, path)
     ix.refresh_snapshot()
     log("session " + sid + " turns=" + str(len(clean)))
     return 200, {"ok": True, "session_id": sid, "turns": len(clean), "stored": str(path),
@@ -252,6 +284,13 @@ def do_health() -> dict:
 
 
 # ---------------------------------------------------------------- HTTP
+
+class _BodyError(ValueError):
+    def __init__(self, code: int, msg: str) -> None:
+        super().__init__(msg)
+        self.code = code
+        self.msg = msg
+
 
 class FastHTTPServer(ThreadingHTTPServer):
     request_queue_size = 32
@@ -279,9 +318,12 @@ class H(BaseHTTPRequestHandler):
         return True
 
     def _body(self) -> bytes:
-        n = int(self.headers.get("Content-Length") or 0)
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            raise _BodyError(400, "invalid Content-Length")
         if n > MAX_BODY:
-            raise ValueError("body too large")
+            raise _BodyError(413, "body too large")
         return self.rfile.read(n) if n else b""
 
     def do_GET(self):
@@ -339,6 +381,8 @@ class H(BaseHTTPRequestHandler):
                     self._send(404, {"ok": False, "error": "not found"})
                     return
             self._send(code, out)
+        except _BodyError as e:
+            self._send(e.code, {"ok": False, "error": e.msg})
         except Exception as e:  # noqa: BLE001
             log("POST " + u.path + " error: " + traceback.format_exc()[-800:])
             self._send(500, {"ok": False, "error": type(e).__name__})

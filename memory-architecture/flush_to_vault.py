@@ -16,6 +16,8 @@ Steps:
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import datetime as dt
 import json
 import os
@@ -115,7 +117,87 @@ def redact_secrets(text: str) -> tuple[str, int]:
     return SECRET_RE.sub(_sub, text), hits
 
 
+@contextlib.contextmanager
+def single_instance():
+    """Only one flusher at a time (nightly launchd run vs. a manual run)."""
+    ix.ensure_state_dirs()
+    fd = os.open(str(ix.STATE_DIR / "flush.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise SystemExit("Another flush_to_vault.py run is in progress; try again later.")
+        yield
+    finally:
+        os.close(fd)
+
+
+def _read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def purge_retracted(reachy_root: Path, ret: dict) -> int:
+    """Deferred purge: strike forgotten facts out of Reachy's own vault files.
+
+    Only files under the Reachy memory folder are touched (facts.md and episodic/*.md), and only
+    lines that name a retracted capture id or match a retraction query. Matching lines are struck
+    through (~~...~~); the indexer drops struck-through text, so forgotten facts leave recall.
+    Idempotent: already struck lines are skipped.
+    """
+    ids = [i for i in ret.get("ids", []) if isinstance(i, str) and i]
+    matchers = ix.retracted_matchers(ret)
+    if not ids and not matchers:
+        return 0
+    files = [reachy_root / "facts.md"]
+    ep = reachy_root / "episodic"
+    if ep.is_dir():
+        files += sorted(ep.glob("*.md"))
+    struck = 0
+    for f in files:
+        if f.is_symlink() or not f.is_file():
+            continue
+        text = _read_text(f)
+        if not text:
+            continue
+        out = []
+        changed = False
+        in_retracted_section = False
+        for line in text.splitlines(keepends=True):
+            body = line.rstrip("\r\n")
+            eol = line[len(body):]
+            stripped = body.strip()
+            if stripped.startswith("#"):
+                in_retracted_section = stripped.lower().startswith("## retracted facts")
+            if (not stripped or stripped.startswith("#") or stripped == "---" or in_retracted_section
+                    or stripped.startswith("~~") or stripped.startswith("- ~~")):
+                out.append(line)
+                continue
+            hit = any(re.search(r"(?<![\w])" + re.escape(i) + r"(?![\w])", body) for i in ids)
+            if not hit and matchers and not stripped.startswith("- Retracted "):
+                hit = ix.is_retracted_text(ix.norm(body), matchers)
+            if hit:
+                indent = body[: len(body) - len(body.lstrip())]
+                out.append(f"{indent}~~{stripped}~~{eol}")
+                struck += 1
+                changed = True
+            else:
+                out.append(line)
+        if changed:
+            tmp = f.with_name(f.name + ".flush.tmp")
+            tmp.write_text("".join(out), encoding="utf-8")
+            os.replace(tmp, f)
+    return struck
+
+
 def main() -> int:
+    with single_instance():
+        return _main()
+
+
+def _main() -> int:
     ap = argparse.ArgumentParser(description="Flush Reachy sessions & captures to your Markdown vault")
     ap.add_argument("--dry-run", action="store_true", help="Print generated note without writing")
     args = ap.parse_args()
@@ -145,9 +227,25 @@ def main() -> int:
                 and c.get("status") != "retracted" and c["id"] not in retracted_ids]
     new_rets = [r for r in ret.get("retractions", []) if r.get("id") and r["id"] not in done_rets]
 
+    reachy_root = ix.ALLOWLIST.get("reachy") or next(iter(ix.ALLOWLIST.values()))
+    ep_dir = reachy_root / "episodic"
+    existing = ""
+    for prev in sorted(ep_dir.glob("*-reachy-sessions.md")) if ep_dir.is_dir() else []:
+        existing += _read_text(prev)
+    facts_path = reachy_root / "facts.md"
+    existing_facts = _read_text(facts_path)
+    # Crash safety: if a previous run wrote records but died before saving flush_state.json,
+    # the record ids are already in the notes; do not append them a second time.
+    new_sessions = [s for s in new_sessions if f"## Session {s['session_id']}\n" not in existing + "\n"]
+    new_caps = [c for c in new_caps if not re.search(r"(?<![\w])" + re.escape(str(c["id"])) + r"(?![\w])", existing_facts)]
+    new_rets = [r for r in new_rets if f"Retracted {r['id']}:" not in existing]
+
     if not new_sessions and not new_caps and not new_rets:
         print("Nothing new to flush.")
         if not args.dry_run:
+            purged = purge_retracted(reachy_root, ret)
+            if purged:
+                print(f"Struck through {purged} forgotten line(s) in Reachy's vault files.")
             save_state(state)
         return 0
 
@@ -185,7 +283,6 @@ def main() -> int:
         print(head + section)
         return 0
 
-    reachy_root = ix.ALLOWLIST.get("reachy") or next(iter(ix.ALLOWLIST.values()))
     ep_dir = reachy_root / "episodic"
     ep_dir.mkdir(parents=True, exist_ok=True)
     out_file = ep_dir / f"{today}-reachy-sessions.md"
@@ -197,10 +294,22 @@ def main() -> int:
     if new_caps:
         facts_file = reachy_root / "facts.md"
         facts_file.parent.mkdir(parents=True, exist_ok=True)
+        prefix = ""
+        if facts_file.exists() and facts_file.stat().st_size and not _read_text(facts_file).endswith("\n"):
+            prefix = "\n"
         with facts_file.open("a", encoding="utf-8") as fh:
+            fh.write(prefix)
             for c in new_caps:
                 safe_txt, _ = redact_secrets(str(c.get("fact", "")))
                 fh.write(f"- {c['id']} ({today}): {safe_txt}\n")
+
+    # Mark flushed captures exported so the wake brief no longer lists them as "not yet filed".
+    for c in new_caps:
+        ix.append_jsonl(ix.PENDING_PATH, {"type": "status", "id": c["id"], "exported": True, "ts": ix.now_iso()})
+
+    purged = purge_retracted(reachy_root, ix.read_retracted())
+    if purged:
+        print(f"Struck through {purged} forgotten line(s) in Reachy's vault files.")
 
     for s in new_sessions:
         state["sessions"].append(s["session_id"])

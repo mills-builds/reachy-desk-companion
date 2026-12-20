@@ -27,6 +27,7 @@ import math
 import os
 import re
 import sqlite3
+import sys
 import stat
 import threading
 import time
@@ -35,8 +36,12 @@ import urllib.request
 from pathlib import Path
 
 HOME = Path.home()
-VAULT = Path(os.environ.get("REACHY_MEMORY_VAULT", str(HOME / "reachy-vault")))
+VAULT = Path(os.environ.get("REACHY_MEMORY_VAULT") or str(HOME / "reachy-vault")).expanduser()
 DEFAULT_FOLDERS = "Reachy,Wiki"
+# Root key used for Reachy's live pending captures in the chunk index. It is not a vault folder:
+# captures are searchable in scope "all" and in scope "reachy" whatever REACHY_MEMORY_FOLDERS says.
+CAPTURE_ROOT = "pending"
+RESERVED_KEYS = {CAPTURE_ROOT, "captures"}
 
 
 def _parse_folders(spec: str) -> dict[str, Path]:
@@ -56,6 +61,8 @@ def _parse_folders(spec: str) -> dict[str, Path]:
             continue  # never let a configured folder escape the vault
         rel = "/".join(parts)
         key = rel.lower()
+        if key in RESERVED_KEYS:
+            continue  # would collide with the synthetic pending-capture root
         out.setdefault(key, VAULT / rel)
     return out
 
@@ -64,7 +71,7 @@ def _parse_folders(spec: str) -> dict[str, Path]:
 # REACHY_MEMORY_FOLDERS="Reachy,Wiki,Notes,Projects". Root keys are the lowercased folder path.
 ALLOWLIST = _parse_folders(os.environ.get("REACHY_MEMORY_FOLDERS", "") or DEFAULT_FOLDERS) \
     or _parse_folders(DEFAULT_FOLDERS)
-STATE_DIR = Path(os.environ.get("REACHY_MEMORY_STATE", str(HOME / ".reachy-memory")))
+STATE_DIR = Path(os.environ.get("REACHY_MEMORY_STATE") or str(HOME / ".reachy-memory")).expanduser()
 DB_PATH = STATE_DIR / "index.sqlite"
 PENDING_PATH = STATE_DIR / "pending_captures.jsonl"
 RETRACTED_PATH = STATE_DIR / "retracted_ids.json"
@@ -118,6 +125,13 @@ def root_status() -> dict[str, dict]:
 
 
 def _fd_path(fd: int):
+    """Real path of an opened descriptor: /proc/self/fd on Linux, F_GETPATH on macOS, else None."""
+    try:
+        return os.readlink(f"/proc/self/fd/{fd}")
+    except OSError:
+        pass
+    if sys.platform != "darwin":
+        return None
     import fcntl
     try:
         buf = fcntl.fcntl(fd, 50, b"\0" * 1024)  # F_GETPATH (macOS)
@@ -472,10 +486,12 @@ def read_jsonl(path: Path) -> list[dict]:
                 if not line:
                     continue
                 try:
-                    out.append(json.loads(line))
+                    rec = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-    except FileNotFoundError:
+                if isinstance(rec, dict):
+                    out.append(rec)
+    except (FileNotFoundError, UnicodeDecodeError):
         pass
     return out
 
@@ -484,7 +500,9 @@ def append_jsonl(path: Path, obj: dict) -> None:
     ensure_state_dirs()
     fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
     try:
-        os.write(fd, (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
+        data = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+        while data:
+            data = data[os.write(fd, data):]
         os.fsync(fd)
     finally:
         os.close(fd)
@@ -510,6 +528,26 @@ def write_retracted(d: dict) -> None:
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(d, f, ensure_ascii=False, indent=2)
     os.replace(tmp, RETRACTED_PATH)
+
+
+def retracted_matchers(retracted: dict) -> list[tuple[str, list[str]]]:
+    """(normalized phrase, content terms) for every retraction query."""
+    out = []
+    for q in retracted.get("queries", []):
+        nq = norm(q) if isinstance(q, str) else ""
+        if nq:
+            out.append((nq, query_terms(q)))
+    return out
+
+
+def is_retracted_text(nblob: str, matchers: list) -> bool:
+    """True if normalized text contains a forgotten phrase or every content term of one."""
+    for nq, terms in matchers:
+        if nq in nblob:
+            return True
+        if terms and all(t in nblob for t in terms):
+            return True
+    return False
 
 
 def norm(s: str) -> str:
@@ -563,7 +601,7 @@ def sync_captures(c: sqlite3.Connection) -> None:
         except ValueError:
             mtime = time.time()
         cat = cap.get("category", "fact")
-        _insert_chunk(c, path, "reachy", "Reachy memory capture", cat, cat, cap.get("fact", ""), mtime, kind="capture")
+        _insert_chunk(c, path, CAPTURE_ROOT, "Reachy memory capture", cat, cat, cap.get("fact", ""), mtime, kind="capture")
         changed = True
     if changed:
         _cache["stamp"] = None
@@ -690,9 +728,21 @@ def _fts_query(terms: list[str]) -> str:
 
 
 def _scope_roots(scope: str) -> tuple:
-    if scope in ALLOWLIST:
-        return (scope,)
-    return tuple(ALLOWLIST)
+    """Vault roots searched for a scope, plus the pending-capture root for "all" and "reachy"."""
+    if scope == "all" or (scope not in ALLOWLIST and scope != "reachy"):
+        return tuple(dict.fromkeys([*ALLOWLIST, "reachy", CAPTURE_ROOT]))
+    if scope == "reachy":
+        return ("reachy", CAPTURE_ROOT)
+    return (scope,)
+
+
+def _norm_scope(scope) -> str:
+    scope = str(scope or "all").strip().lower()
+    if scope == "all":
+        return "all"
+    if scope in ALLOWLIST or scope == "reachy":
+        return scope
+    return "all"
 
 
 try:
@@ -766,7 +816,7 @@ def snippet_for(body: str, terms: list[str], limit: int = 220) -> str:
 
 def search(query: str, scope: str = "all", limit: int = 3, use_vectors: bool = True) -> dict:
     t0 = time.perf_counter()
-    scope = scope if scope in ALLOWLIST or scope == "all" else "all"
+    scope = _norm_scope(scope)
     try:
         limit = int(limit or 3)
     except (TypeError, ValueError):
@@ -807,7 +857,8 @@ def search(query: str, scope: str = "all", limit: int = 3, use_vectors: bool = T
     order = sorted(fused, key=lambda k: fused[k], reverse=True)
 
     retracted = read_retracted()
-    rq = [norm(q) for q in retracted.get("queries", []) if norm(q)]
+    rq = retracted_matchers(retracted)
+    rids = [i for i in retracted.get("ids", []) if isinstance(i, str) and i]
     results = []
     total = 0
     seen_paths = set()
@@ -816,12 +867,12 @@ def search(query: str, scope: str = "all", limit: int = 3, use_vectors: bool = T
         if r is None:
             continue
         blob = norm(r["title"] + " " + r["heading"] + " " + r["body"])
-        if any(q in blob for q in rq):
+        if is_retracted_text(blob, rq) or any(i in r["body"] for i in rids):
             continue
         if r["path"] in seen_paths:
             continue
         seen_paths.add(r["path"])
-        snip = snippet_for(r["body"], terms)
+        snip = snippet_for(r["body"], terms) or snippet_for(r["heading"] or r["title"], terms)
         if not snip:
             continue
         title = r["title"] if not r["heading"] or r["heading"] == r["title"] else r["title"] + " / " + r["heading"]
@@ -872,11 +923,12 @@ def read_wake_brief() -> str | None:
 def build_brief() -> dict:
     base = read_wake_brief()
     retracted = read_retracted()
-    rq = [norm(q) for q in retracted.get("queries", []) if norm(q)]
+    rq = retracted_matchers(retracted)
     if base and rq:
-        base = "\n".join(l for l in base.splitlines() if not any(q in norm(l) for q in rq))
+        base = "\n".join(l for l in base.splitlines() if not is_retracted_text(norm(l), rq))
     today = today_local()
-    caps = [c for c in active_captures() if not any(q in norm(c.get("fact", "")) for q in rq)]
+    caps = [c for c in active_captures() if not is_retracted_text(norm(c.get("fact", "")), rq)
+            and not c.get("exported")]
     caps.sort(key=lambda x: x.get("ts", ""))
     pinned = [x for x in caps if x.get("pin_to_brief")]
     others = [x for x in caps if not x.get("pin_to_brief")][-12:]

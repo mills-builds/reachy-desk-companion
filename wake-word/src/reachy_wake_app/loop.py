@@ -95,7 +95,7 @@ def _timer_lock_active() -> bool:
 
 def run_loop(source, detector, sm, robot, dlog, stop_event=None, clock=time.monotonic,
              sync_interval_s=2.0, stats_interval_s=60.0, dry_run=False,
-             wake_hold_s=1.5, wake_block_after_sleep_s=3.0, threaded_source=True):
+             wake_hold_s=1.5, wake_block_after_sleep_s=3.0, threaded_source=True, clip_saver=None):
     """Returns a summary dict. source.read() -> bytes (b"" = nothing yet, None = end)."""
     stop_event = stop_event or threading.Event()
     actions = []
@@ -117,14 +117,40 @@ def run_loop(source, detector, sm, robot, dlog, stop_event=None, clock=time.mono
         reader = _Reader(source, q, stop_event)
         reader.start()
 
+    # Wake clips: detection log lines for wake detections wait until the 0.5 s of audio after the
+    # detection has arrived, so the record can carry the saved clip path.
+    deferred = []  # [(rec, log_level_text)]
+
+    def emit(rec, request_clip=False):
+        if clip_saver is not None and request_clip and rec.get("detection") == "wake":
+            clip_saver.request(rec, rec["audio_time_s"], rec["score"])
+            deferred.append(rec)
+            return
+        dlog.write(rec)
+        log.info("DETECTION %s", json.dumps(rec))
+
+    def flush_clips(force=False):
+        if clip_saver is None:
+            return
+        for rec, path in clip_saver.ready(force=force):
+            if path:
+                rec["clip"] = path
+        if force:
+            done = deferred[:]
+        else:
+            done = [r for r in deferred if not any(p[0] is r for p in clip_saver.pending)]
+        for rec in done:
+            deferred.remove(rec)
+            dlog.write(rec)
+            log.info("DETECTION %s", json.dumps(rec))
+
     def log_ignored(ev, reason):
         kind, name, score, at = ev
         n_det_box[0] += 1
         rec = {"event": "detection", "detection": kind, "model": name, "score": round(score, 3),
                "state_before": sm.state, "action": "ignore", "reason": reason,
                "audio_time_s": round(at, 2), "dry_run": dry_run, "state_after": sm.state}
-        dlog.write(rec)
-        log.info("DETECTION %s", json.dumps(rec))
+        emit(rec, request_clip=True)
 
     def process(ev):
         kind, name, score, at = ev
@@ -133,24 +159,22 @@ def run_loop(source, detector, sm, robot, dlog, stop_event=None, clock=time.mono
         state_before = sm.state
         if act.busy.is_set():
             d_action, reason = "ignore", "ignored_action_in_progress"
+        elif kind == "sleep" and state_before == "awake" and _timer_lock_active():
+            # Timer sleep-lock: checked BEFORE the state machine commits, so a suppressed sleep
+            # leaves the state (and cooldown) unchanged and the listener still knows Reachy is awake.
+            d_action, reason = "ignore", "timer_active"
+            log.info("Suppressing sleep detection while timer is active")
         else:
             d = sm.handle(kind, t_det)
             d_action, reason = d.action, d.reason
         rec = {"event": "detection", "detection": kind, "model": name, "score": round(score, 3),
                "state_before": state_before, "action": d_action, "reason": reason,
                "audio_time_s": round(at, 2), "dry_run": dry_run}
-        if d_action == "sleep" and _timer_lock_active():
-            d_action = "ignore"
-            reason = "timer_active"
-            rec["action"] = d_action
-            rec["reason"] = reason
-            log.info("Suppressing sleep detection while timer is active")
         if d_action in ("wake", "sleep"):
             act.start(d_action, state_before)
             actions.append((kind, d_action, None))
         rec["state_after"] = sm.state
-        written = dlog.write(rec)
-        log.info("DETECTION %s", json.dumps(written))
+        emit(rec, request_clip=True)
 
     def collect_results():
         while True:
@@ -188,6 +212,7 @@ def run_loop(source, detector, sm, robot, dlog, stop_event=None, clock=time.mono
             if not threaded_source:
                 break
         collect_results()
+        flush_clips()
         now = clock()
         # keep state in sync with the robot (antenna touch, dashboard, conversation app sleep/timeout)
         if (sync_interval_s and now - last_sync >= sync_interval_s and not act.busy.is_set()
@@ -200,6 +225,8 @@ def run_loop(source, detector, sm, robot, dlog, stop_event=None, clock=time.mono
                 sm.set_state(rs)
             last_sync = now
         if chunk:
+            if clip_saver is not None:
+                clip_saver.add_audio(chunk)
             samples += len(chunk) // 2
             audio_s = samples / 16000
             events = [(k, n, s, audio_s) for k, n, s in detector.feed(chunk)]
@@ -241,6 +268,7 @@ def run_loop(source, detector, sm, robot, dlog, stop_event=None, clock=time.mono
     while act.busy.is_set() and time.monotonic() < deadline:
         time.sleep(0.05)
     collect_results()
+    flush_clips(force=True)
     cpu = time.process_time() - cpu_start
     return {"detections": n_det_box[0], "actions": actions, "audio_s": round(audio_s, 2), "cpu_s": round(cpu, 2),
             "cpu_per_audio_s": round(cpu / max(audio_s, 1e-6), 3),

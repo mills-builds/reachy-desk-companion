@@ -108,7 +108,15 @@ class TimerManager:
             }
         try:
             if not payload["timers"]:
-                if os.path.exists(TIMER_LOCK_PATH):
+                # Only remove a lock file this process owns; another live process's timers must keep their lock.
+                try:
+                    with open(TIMER_LOCK_PATH, "r", encoding="utf-8") as fh:
+                        owner = json.load(fh).get("pid")
+                except FileNotFoundError:
+                    return
+                except (OSError, ValueError, AttributeError):
+                    owner = os.getpid()
+                if owner in (os.getpid(), None) or not _pid_alive(owner):
                     os.remove(TIMER_LOCK_PATH)
                 return
             tmp = f"{TIMER_LOCK_PATH}.{os.getpid()}.tmp"

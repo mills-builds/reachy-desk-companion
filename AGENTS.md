@@ -123,7 +123,7 @@ python3 scripts/render_templates.py --config config.yaml
    - `voice-and-personality/bridge/` + `~/reachy_brains/venv` + `gemini-bridge.service`
    - `/etc/systemd/system/reachy-mini-daemon.service.d/brains.conf` (which also loads `~/.config/reachy_brains/env` via `EnvironmentFile=-`)
    - `REACHY_MINI_CUSTOM_PROFILE=desk_companion` in `~/.config/reachy_mini/conversation_app/.env`
-3. **Optional local Gemini Live bridge routing:** If you want the conversation app to talk to the local Gemini bridge instead of Pollen's hosted Hugging Face realtime server, add `HF_REALTIME_CONNECTION_MODE=direct` and `HF_REALTIME_WS_URL=ws://127.0.0.1:8765/v1/realtime` to `~/.config/reachy_mini/conversation_app/.env`.
+3. **Optional local Gemini Live bridge routing:** If you want the conversation app to talk to the local Gemini bridge instead of Pollen's hosted Hugging Face realtime server, add `HF_REALTIME_CONNECTION_MODE=local` and `HF_REALTIME_WS_URL=ws://127.0.0.1:8765/v1/realtime` to `~/.config/reachy_mini/conversation_app/.env`.
 
 ---
 

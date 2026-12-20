@@ -36,6 +36,7 @@ SESSIONS_DIR = DATA_DIR / "sessions"
 BRIEF_CACHE = DATA_DIR / "wake_brief_cache.md"
 
 _sync_lock = threading.Lock()
+_sync_rerun = threading.Event()
 
 
 def now_iso() -> str:
@@ -54,20 +55,30 @@ def request(method: str, path: str, payload=None, timeout: float = TOOL_TIMEOUT_
                                  headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, json.loads(r.read().decode("utf-8") or "{}")
+            return r.status, _parse_body(r.read())
     except urllib.error.HTTPError as e:
-        try:
-            body = json.loads(e.read().decode("utf-8") or "{}")
-        except Exception:  # noqa: BLE001
+        body = _parse_body(e.read())
+        if not body:
             body = {"ok": False, "error": "HTTP " + str(e.code)}
         return e.code, body
+
+
+def _parse_body(raw: bytes) -> dict:
+    """Decode a JSON object response; anything else (HTML error page, list, bad UTF-8) -> {}."""
+    try:
+        body = json.loads(raw.decode("utf-8") or "{}")
+    except Exception:  # noqa: BLE001
+        return {}
+    return body if isinstance(body, dict) else {}
 
 
 # ------------------------------------------------------------------ offline queue
 
 def queue_offline(kind: str, payload: dict) -> str:
     _ensure_dirs()
-    qid = kind + "_" + dt.datetime.now().strftime("%Y%m%d%H%M%S") + "_" + uuid.uuid4().hex[:6]
+    # Timestamp first so replay (sorted by file name) follows the order the owner asked,
+    # e.g. "remember X" queued before "forget X" is replayed in that order.
+    qid = dt.datetime.now().strftime("%Y%m%d%H%M%S%f") + "_" + kind + "_" + uuid.uuid4().hex[:6]
     rec = {"kind": kind, "queued_at": now_iso(), "payload": payload}
     tmp = PENDING_SYNC_DIR / (qid + ".tmp")
     tmp.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
@@ -83,9 +94,10 @@ def _post_session_file(path: Path, timeout: float) -> bool:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return 200 <= r.status < 300
     except urllib.error.HTTPError as e:
-        # 4xx means the file will never be accepted; drop it rather than retry forever.
-        return 400 <= e.code < 500
-    except (urllib.error.URLError, OSError):
+        # 400/413/422 mean the file will never be accepted; drop it rather than retry forever.
+        # Other 4xx (403/404/408/429) can be transient or a misconfiguration: keep and retry.
+        return e.code in (400, 413, 422)
+    except (urllib.error.URLError, OSError, ValueError):
         return False
 
 
@@ -94,8 +106,10 @@ def sync_pending(timeout: float = SYNC_TIMEOUT_S) -> dict:
     stats = {"queued_sent": 0, "queued_left": 0, "sessions_sent": 0, "sessions_left": 0}
     if not _sync_lock.acquire(blocking=False):
         stats["busy"] = True
+        _sync_rerun.set()  # the running sync does one more pass before it releases the lock
         return stats
     try:
+        _sync_rerun.clear()
         _ensure_dirs()
         for p in sorted(PENDING_SYNC_DIR.glob("*.json")):
             try:
@@ -113,9 +127,15 @@ def sync_pending(timeout: float = SYNC_TIMEOUT_S) -> dict:
                 status, _ = request("POST", path, payload, timeout=timeout)
             except (urllib.error.URLError, OSError):
                 break  # Mac still unreachable
-            if status < 500:
+            if 200 <= status < 300:
                 p.unlink(missing_ok=True)
                 stats["queued_sent"] += 1
+            elif status in (400, 413, 422):
+                # Permanently rejected (e.g. refused secret): keep a copy for inspection, stop retrying.
+                os.replace(p, p.with_suffix(".rejected"))
+                stats["queued_rejected"] = stats.get("queued_rejected", 0) + 1
+            else:
+                break  # 403/404/408/429/5xx: keep queued and retry later
         stats["queued_left"] = len(list(PENDING_SYNC_DIR.glob("*.json")))
         for p in sorted(SESSIONS_DIR.glob("*.done.jsonl")):
             if _post_session_file(p, timeout):
@@ -126,7 +146,11 @@ def sync_pending(timeout: float = SYNC_TIMEOUT_S) -> dict:
         stats["sessions_left"] = len(list(SESSIONS_DIR.glob("*.done.jsonl")))
         return stats
     finally:
+        rerun = _sync_rerun.is_set()
+        _sync_rerun.clear()
         _sync_lock.release()
+        if rerun:
+            sync_in_background()
 
 
 def sync_in_background() -> None:
@@ -150,12 +174,14 @@ class TranscriptSink:
         self.turns = 0
 
     def record(self, role: str, text: str) -> None:
-        if self._closed or not isinstance(text, str) or not text.strip():
+        if not isinstance(text, str) or not text.strip():
             return
         try:
             _ensure_dirs()
             line = json.dumps({"ts": now_iso(), "role": role, "text": text}, ensure_ascii=False) + "\n"
             with self._lock:
+                if self._closed:
+                    return
                 new = not self.path.exists()
                 with open(self.path, "a", encoding="utf-8") as f:
                     if new:
@@ -216,7 +242,7 @@ def fetch_brief(timeout: float = BRIEF_TIMEOUT_S):
             brief = body["brief"].strip()
             try:
                 _ensure_dirs()
-                tmp = BRIEF_CACHE.with_suffix(".tmp")
+                tmp = BRIEF_CACHE.with_name(BRIEF_CACHE.name + "." + uuid.uuid4().hex[:8] + ".tmp")
                 tmp.write_text(brief, encoding="utf-8")
                 os.replace(tmp, BRIEF_CACHE)
             except OSError:

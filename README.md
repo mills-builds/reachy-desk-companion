@@ -22,7 +22,8 @@ A complete, modular, **agent-facing** stack for turning a **Pollen Robotics Reac
 │   Reachy Mini Wireless   │ ◄────────────────────► │     Host Computer (Mac / Linux)   │
 │  (Raspberry Pi / Linux)  │                        │                                   │
 │                          │  :8771 /brief, /recall │  memory_service.py (SQLite FTS5 + │
-│  reachy-wake-app.service │  /remember, /session   │  Ollama nomic-embed-text)         │
+│  reachy-wake-app.service │  /capture, /forget,    │  Ollama nomic-embed-text)         │
+│                          │  /sessions             │                                   │
 │   └─ openWakeWord ONNX   │                        │   └─ Markdown / Obsidian Vault    │
 │                          │                        │   └─ flush_to_vault.py (nightly)  │
 │  reachy-mini-daemon      │  :8770 /screen         │                                   │

@@ -80,8 +80,10 @@ cp "$STAGE/voice-and-personality/systemd/gemini-bridge.service" ~/.config/system
 # Create bridge venv if missing
 if [ ! -x ~/reachy_brains/venv/bin/python ]; then
   python3 -m venv ~/reachy_brains/venv
-  ~/reachy_brains/venv/bin/pip install -q --upgrade pip google-genai websockets numpy
 fi
+# Always reconcile dependencies (a venv left half-provisioned by a failed pip run gets repaired).
+~/reachy_brains/venv/bin/python -m pip install -q --upgrade pip google-genai websockets numpy
+~/reachy_brains/venv/bin/python -c 'import google.genai, websockets, numpy' 
 
 # Ensure wake-word runtime dependencies exist in apps_venv
 /venvs/apps_venv/bin/python -c 'import numpy, onnxruntime' 2>/dev/null || /venvs/apps_venv/bin/pip install -q numpy onnxruntime
@@ -91,7 +93,16 @@ fi
 # Set custom profile in conversation_app .env if not already configured
 CONV_ENV=~/.config/reachy_mini/conversation_app/.env
 touch "$CONV_ENV"
-grep -q '^REACHY_MINI_CUSTOM_PROFILE=' "$CONV_ENV" || echo 'REACHY_MINI_CUSTOM_PROFILE=desk_companion' >> "$CONV_ENV"
+if grep -q '^REACHY_MINI_CUSTOM_PROFILE=' "$CONV_ENV"; then
+  CUR_PROFILE="$(grep '^REACHY_MINI_CUSTOM_PROFILE=' "$CONV_ENV" | tail -n 1 | cut -d= -f2-)"
+  if [ "$CUR_PROFILE" != "desk_companion" ]; then
+    echo "WARN: $CONV_ENV selects REACHY_MINI_CUSTOM_PROFILE=$CUR_PROFILE (left unchanged). Set it to desk_companion to use this repo's profile."
+  fi
+elif [ -s "$CONV_ENV" ] && [ -n "$(tail -c 1 "$CONV_ENV")" ]; then
+  printf '\nREACHY_MINI_CUSTOM_PROFILE=desk_companion\n' >> "$CONV_ENV"
+else
+  echo 'REACHY_MINI_CUSTOM_PROFILE=desk_companion' >> "$CONV_ENV"
+fi
 
 # Install system units (render User/Home if non-pollen user)
 sudo mkdir -p /etc/systemd/system/reachy-mini-daemon.service.d
@@ -99,10 +110,12 @@ sed "s|/home/pollen|$HOME|g" "$STAGE/voice-and-personality/systemd/brains.conf" 
 sed "s|^User=pollen|User=$USER_NAME|" "$STAGE/wake-word/systemd/reachy-wake-app.service" | sudo tee /etc/systemd/system/reachy-wake-app.service >/dev/null
 sudo systemctl daemon-reload
 sudo systemctl restart reachy-mini-daemon.service
-sudo systemctl enable --now reachy-wake-app.service
+sudo systemctl enable reachy-wake-app.service
+sudo systemctl restart reachy-wake-app.service  # restart so an upgraded install runs the new code
 systemctl --user daemon-reload
 sudo loginctl enable-linger "$USER" || true
-systemctl --user enable --now gemini-bridge.service
+systemctl --user enable gemini-bridge.service
+systemctl --user restart gemini-bridge.service
 
 rm -rf "$STAGE"
 echo "Pi deployment complete."

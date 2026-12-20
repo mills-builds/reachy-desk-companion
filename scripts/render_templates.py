@@ -7,6 +7,7 @@ import os
 import re
 import sys
 from pathlib import Path
+from xml.sax.saxutils import escape as xml_escape
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -16,16 +17,21 @@ def parse_simple_yaml(path: Path) -> dict[str, str]:
     out: dict[str, str] = {}
     section = ""
     for raw in path.read_text(encoding="utf-8").splitlines():
-        line = raw.split("#", 1)[0].rstrip()
-        if not line.strip():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
             continue
+        line = raw.rstrip()
         if not line.startswith(" ") and line.endswith(":"):
             section = line[:-1].strip()
             continue
-        m = re.match(r"^\s+([A-Za-z0-9_]+):\s*(.+)$", line)
+        m = re.match(r"^\s+([A-Za-z0-9_]+):\s*(.*)$", line)
         if m:
-            val = m.group(2).strip().strip('"').strip("'")
-            out[f"{section}.{m.group(1)}"] = val
+            val = m.group(2).strip()
+            if val[:1] in ('"', "'") and len(val) >= 2 and val[-1] == val[0]:
+                val = val[1:-1]  # quoted value: keep '#' characters inside
+            else:
+                val = re.split(r"\s#", val, maxsplit=1)[0].strip()
+            out[f"{section}.{m.group(1)}"] = os.path.expanduser(val) if val.startswith("~") else val
     return out
 
 
@@ -52,7 +58,7 @@ def main() -> int:
         dst = tpl.with_suffix("")
         txt = tpl.read_text(encoding="utf-8")
         for k, v in subs.items():
-            txt = txt.replace(k, v)
+            txt = txt.replace(k, xml_escape(v) if dst.suffix == ".plist" else v)
         dst.write_text(txt, encoding="utf-8")
         if dst.suffix == ".sh":
             os.chmod(dst, 0o755)
