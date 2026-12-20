@@ -138,9 +138,12 @@ def main() -> int:
             elif not args.dry_run:
                 state["sessions"].append(sid)
 
-    new_caps = [c for c in ix.read_jsonl(ix.PENDING_PATH) if c.get("id") and c["id"] not in done_caps]
-    retracted = ix.load_retracted()
-    new_rets = [r for r in sorted(retracted) if r not in done_rets]
+    ret = ix.read_retracted()
+    retracted_ids = set(ret.get("ids", []))
+    new_caps = [c for c in ix.all_captures()
+                if c.get("id") and c["id"] not in done_caps
+                and c.get("status") != "retracted" and c["id"] not in retracted_ids]
+    new_rets = [r for r in ret.get("retractions", []) if r.get("id") and r["id"] not in done_rets]
 
     if not new_sessions and not new_caps and not new_rets:
         print("Nothing new to flush.")
@@ -149,18 +152,21 @@ def main() -> int:
         return 0
 
     today = dt.date.today().isoformat()
-    lines = ["---", f"date: {today}", "tags: [reachy, episodic]", "---", "", f"# Reachy Sessions — {today}", ""]
+    header = ["---", f"date: {today}", "tags: [reachy, episodic]", "---", "", f"# Reachy Sessions — {today}", ""]
+    lines = []
 
     if new_caps:
         lines.append("## Explicit Captures (remember_now)")
         for c in new_caps:
-            lines.append(f"- {c['id']} ({c.get('ts', '')}): {c.get('text', '')}")
+            lines.append(f"- {c['id']} ({c.get('ts', '')}): {c.get('fact', '')}")
         lines.append("")
 
     if new_rets:
         lines.append("## Retracted Facts (forget_memory)")
-        for rid in new_rets:
-            lines.append(f"- Retracted {rid}")
+        for r in new_rets:
+            ids = ", ".join(r.get("capture_ids") or []) or "no pending capture matched; match by text"
+            query = json.dumps(r.get("query"), ensure_ascii=False)
+            lines.append(f"- Retracted {r['id']}: query {query} | captures: {ids}")
         lines.append("")
 
     for s in new_sessions:
@@ -169,27 +175,31 @@ def main() -> int:
             lines.append(fmt_turn(t))
         lines.append("")
 
-    body, redacted_count = redact_secrets("\n".join(lines) + "\n")
+    section, redacted_count = redact_secrets("\n".join(lines) + "\n")
+    head, head_hits = redact_secrets("\n".join(header) + "\n")
+    redacted_count += head_hits
     if redacted_count:
         print(f"Redacted {redacted_count} secret-like string(s) before writing.")
 
     if args.dry_run:
-        print(body)
+        print(head + section)
         return 0
 
-    reachy_root = ix.ALLOWLIST["reachy"]
+    reachy_root = ix.ALLOWLIST.get("reachy") or next(iter(ix.ALLOWLIST.values()))
     ep_dir = reachy_root / "episodic"
     ep_dir.mkdir(parents=True, exist_ok=True)
     out_file = ep_dir / f"{today}-reachy-sessions.md"
+    # Only the first write of the day gets the YAML frontmatter + H1; later same-day runs append sections only.
+    first_write = not out_file.exists() or out_file.stat().st_size == 0
     with out_file.open("a", encoding="utf-8") as fh:
-        fh.write(body)
+        fh.write((head if first_write else "") + section)
 
     if new_caps:
         facts_file = reachy_root / "facts.md"
         facts_file.parent.mkdir(parents=True, exist_ok=True)
         with facts_file.open("a", encoding="utf-8") as fh:
             for c in new_caps:
-                safe_txt, _ = redact_secrets(str(c.get("text", "")))
+                safe_txt, _ = redact_secrets(str(c.get("fact", "")))
                 fh.write(f"- {c['id']} ({today}): {safe_txt}\n")
 
     for s in new_sessions:
@@ -197,7 +207,7 @@ def main() -> int:
     for c in new_caps:
         state["captures"].append(c["id"])
     for r in new_rets:
-        state["retractions"].append(r)
+        state["retractions"].append(r["id"])
     state["notes"].append(str(out_file))
     save_state(state)
     print(f"Flushed {len(new_sessions)} session(s), {len(new_caps)} capture(s), {len(new_rets)} retraction(s) -> {out_file}")

@@ -9,3 +9,10 @@ Replaces Reachy's stock 60-fact flat memory with a 100% local LAN memory service
 
 ## Dashboard
 Open `dashboard.html` in a browser to inspect the 3-tier architecture and live service metrics.
+
+## Configuration
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `REACHY_MEMORY_VAULT` | `~/reachy-vault` | Root of your Markdown/Obsidian vault. |
+| `REACHY_MEMORY_FOLDERS` | `Reachy,Wiki` | Comma-separated vault subfolders to index (relative to `REACHY_MEMORY_VAULT`), e.g. `Reachy,Wiki,Notes,Projects`. Only these folders are indexed; everything else in the vault is never read. Blank entries are ignored, absolute paths and `..` are rejected. Search scopes are the lowercased folder names (e.g. `reachy`, `wiki`, `notes`) or `all`. The nightly flush writes to the `Reachy` folder (or the first listed folder if `Reachy` is not included). |
+| `REACHY_MEMORY_STATE` | `~/.reachy-memory` | Derived state (index, pending captures, sessions, flush state). |

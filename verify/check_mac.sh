@@ -12,7 +12,7 @@ if [ "$MODE" = "all" ] || [ "$MODE" = "memory" ]; then
   curl -fsS -m 5 http://127.0.0.1:8771/brief | head -c 300; echo
   echo "==> Checking /recall latency"
   curl -fsS -m 5 -w "\nrecall_time_s=%{time_total}\n" -X POST http://127.0.0.1:8771/recall \
-    -H 'Content-Type: application/json' -d '{"query":"desk","k":3}' | head -c 400; echo
+    -H 'Content-Type: application/json' -d '{"query":"desk","limit":3}' | head -c 400; echo
   if command -v ollama >/dev/null 2>&1; then
     ollama list | grep -q 'nomic-embed-text' && echo "OK: Ollama nomic-embed-text installed." || echo "WARN: nomic-embed-text not pulled yet (FTS5-only fallback active)."
   fi

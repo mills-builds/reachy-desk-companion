@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """indexer.py - Reachy memory index (Tier 2) over a strict read-only vault allowlist.
 
-Indexes markdown ONLY under these canonical roots:
+Indexes markdown ONLY under the canonical roots listed in REACHY_MEMORY_FOLDERS
+(comma-separated subfolders of $REACHY_MEMORY_VAULT; default "Reachy,Wiki"):
   ~/reachy-vault/Reachy
   ~/reachy-vault/Wiki
 plus Reachy's own pending captures in ~/.reachy-memory/pending_captures.jsonl.
@@ -35,10 +36,34 @@ from pathlib import Path
 
 HOME = Path.home()
 VAULT = Path(os.environ.get("REACHY_MEMORY_VAULT", str(HOME / "reachy-vault")))
-ALLOWLIST = {
-    "reachy": VAULT / "Reachy",
-    "wiki": VAULT / "Wiki",
-}
+DEFAULT_FOLDERS = "Reachy,Wiki"
+
+
+def _parse_folders(spec: str) -> dict[str, Path]:
+    """Comma-separated vault subfolders -> {lowercase root key: path}. Blank entries are ignored."""
+    out: dict[str, Path] = {}
+    for raw in spec.split(","):
+        name = raw.strip()
+        if not name:
+            continue
+        if name.startswith(("/", "~")) or (len(name) > 1 and name[1] == ":"):
+            continue  # absolute / home-relative paths are rejected
+        name = name.strip("/")
+        if not name:
+            continue
+        parts = [x for x in Path(name).parts if x not in ("", ".")]
+        if Path(name).is_absolute() or ".." in parts or not parts:
+            continue  # never let a configured folder escape the vault
+        rel = "/".join(parts)
+        key = rel.lower()
+        out.setdefault(key, VAULT / rel)
+    return out
+
+
+# Indexed vault subfolders, relative to REACHY_MEMORY_VAULT. Override with
+# REACHY_MEMORY_FOLDERS="Reachy,Wiki,Notes,Projects". Root keys are the lowercased folder path.
+ALLOWLIST = _parse_folders(os.environ.get("REACHY_MEMORY_FOLDERS", "") or DEFAULT_FOLDERS) \
+    or _parse_folders(DEFAULT_FOLDERS)
 STATE_DIR = Path(os.environ.get("REACHY_MEMORY_STATE", str(HOME / ".reachy-memory")))
 DB_PATH = STATE_DIR / "index.sqlite"
 PENDING_PATH = STATE_DIR / "pending_captures.jsonl"
@@ -398,7 +423,8 @@ def reindex(force: bool = False) -> dict:
     t0 = time.perf_counter()
     st = {"changed": 0, "removed": 0, "files": 0}
     c = db()
-    known = {r["path"]: r["mtime"] for r in c.execute("SELECT path, mtime FROM files WHERE root IN ('reachy','wiki')")}
+    known = {r["path"]: r["mtime"] for r in c.execute("SELECT path, mtime FROM files WHERE root IN (" + ",".join("?" * len(ALLOWLIST)) + ")",
+                                                    tuple(ALLOWLIST))}
     seen = set()
     to_update = []
     for root_key in ALLOWLIST:
@@ -664,11 +690,9 @@ def _fts_query(terms: list[str]) -> str:
 
 
 def _scope_roots(scope: str) -> tuple:
-    if scope == "reachy":
-        return ("reachy",)
-    if scope == "wiki":
-        return ("wiki",)
-    return ("reachy", "wiki")
+    if scope in ALLOWLIST:
+        return (scope,)
+    return tuple(ALLOWLIST)
 
 
 try:
@@ -742,7 +766,7 @@ def snippet_for(body: str, terms: list[str], limit: int = 220) -> str:
 
 def search(query: str, scope: str = "all", limit: int = 3, use_vectors: bool = True) -> dict:
     t0 = time.perf_counter()
-    scope = scope if scope in ("reachy", "wiki", "all") else "all"
+    scope = scope if scope in ALLOWLIST or scope == "all" else "all"
     try:
         limit = int(limit or 3)
     except (TypeError, ValueError):
@@ -828,8 +852,9 @@ BRIEF_HEADER = "Reachy's memory brief (use naturally, do not recite):"
 
 
 def read_wake_brief() -> str | None:
-    root = _canonical_roots()["reachy"]
-    if not os.path.isdir(root):
+    roots = _canonical_roots()
+    root = roots.get("reachy") or next(iter(roots.values()), "")
+    if not root or not os.path.isdir(root):
         return None
     p = os.path.join(root, "wake-brief.md")
     if os.path.islink(p):
