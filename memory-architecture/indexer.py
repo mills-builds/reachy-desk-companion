@@ -90,6 +90,7 @@ GRAPH_HOP_DECAY = max(0.05, min(0.95, float(os.environ.get("REACHY_MEMORY_HOP_DE
 GRAPH_WEIGHT = max(0.0, min(2.0, float(os.environ.get("REACHY_MEMORY_GRAPH_WEIGHT", "0.45"))))
 GRAPH_MAX_SEEDS = 5
 GRAPH_MAX_FANOUT = 24
+SCHEMA_VERSION = "2"
 BT = chr(96)
 
 _lock = threading.RLock()
@@ -363,7 +364,34 @@ CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 
 _tls = threading.local()
 _schema_ready = False
+_db_epoch = 0
 _schema_lock = threading.Lock()
+_CORRUPT_MARKERS = (
+    "database disk image is malformed",
+    "file is not a database",
+    "quick_check failed",
+    "malformed",
+    "corrupt",
+)
+
+
+def _fsync_dir(path: Path) -> None:
+    """Best-effort fsync on a directory to make atomic renames durable across power loss."""
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _is_corruption_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return any(m in msg for m in _CORRUPT_MARKERS)
 _stats_snapshot: dict = {
     "files": {},
     "chunks": 0,
@@ -405,9 +433,23 @@ def _open_connection() -> sqlite3.Connection:
     return conn
 
 
-def db() -> sqlite3.Connection:
-    global _schema_ready
+def close_thread_db() -> None:
     conn = getattr(_tls, "conn", None)
+    if conn is not None:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+        _tls.conn = None
+        _tls.epoch = -1
+
+
+def db() -> sqlite3.Connection:
+    global _schema_ready, _db_epoch
+    conn = getattr(_tls, "conn", None)
+    if conn is not None and getattr(_tls, "epoch", -1) != _db_epoch:
+        close_thread_db()
+        conn = None
     if conn is None:
         ensure_state_dirs()
         try:
@@ -420,19 +462,29 @@ def db() -> sqlite3.Connection:
                             raise sqlite3.DatabaseError("quick_check failed")
                         conn.executescript(SCHEMA)
                         _schema_ready = True
-        except sqlite3.DatabaseError:
+        except sqlite3.DatabaseError as exc:
+            if not _is_corruption_error(exc):
+                try:
+                    if conn is not None:
+                        conn.close()
+                except sqlite3.Error:
+                    pass
+                raise
             try:
                 if conn is not None:
                     conn.close()
             except sqlite3.Error:
                 pass
-            with _schema_lock:
-                _quarantine_corrupt_db()
-                _schema_ready = False
-                conn = _open_connection()
-                conn.executescript(SCHEMA)
-                _schema_ready = True
+            with _lock:
+                with _schema_lock:
+                    _quarantine_corrupt_db()
+                    _db_epoch += 1
+                    _schema_ready = False
+                    conn = _open_connection()
+                    conn.executescript(SCHEMA)
+                    _schema_ready = True
         _tls.conn = conn
+        _tls.epoch = _db_epoch
     return conn
 
 
@@ -584,6 +636,10 @@ def reindex(force: bool = False) -> dict:
     t0 = time.perf_counter()
     st = {"changed": 0, "removed": 0, "files": 0}
     c = db()
+    sv_row = c.execute("SELECT v FROM meta WHERE k='schema_version'").fetchone()
+    needs_migration = (sv_row is None) or (sv_row[0] != SCHEMA_VERSION)
+    if needs_migration:
+        force = True
     known = {r["path"]: r["mtime"] for r in c.execute("SELECT path, mtime FROM files WHERE root IN (" + ",".join("?" * len(ALLOWLIST)) + ")",
                                                     tuple(ALLOWLIST))}
     seen = set()
@@ -612,8 +668,10 @@ def reindex(force: bool = False) -> dict:
                 did_write = True
     with _lock:
         with c:
-            if did_write or force:
+            if did_write or force or needs_migration:
                 st["links"] = resolve_links(c)
+                c.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('schema_version', ?)", (SCHEMA_VERSION,))
+                did_write = True
             else:
                 st["links"] = c.execute("SELECT COUNT(*) FROM links WHERE dst_path IS NOT NULL").fetchone()[0]
             if sync_captures(c):
@@ -681,6 +739,7 @@ def write_retracted(d: dict) -> None:
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, RETRACTED_PATH)
+    _fsync_dir(RETRACTED_PATH.parent)
 
 
 def retracted_matchers(retracted: dict) -> list[tuple[str, list[str]]]:
@@ -1219,6 +1278,7 @@ def search(
             scored_graph.append((best_sc * reinforce * hub_damp, nb))
         scored_graph.sort(key=lambda item: (-item[0], graph_hop_map.get(item[1], 2), item[1]))
 
+        top_direct = max((path_score[p] for p in direct_paths), default=0.0)
         for grank, (_, nb) in enumerate(scored_graph):
             g_rrf = gweight * (1.0 / (15 + grank + 1))
             if nb in direct_paths:
@@ -1227,10 +1287,11 @@ def search(
                     if vp not in path_via[nb] and len(path_via[nb]) < 3:
                         path_via[nb].append(vp)
             else:
-                # Pure graph-expanded discovery: scale into the RRF band so 1-2 hop answers
-                # beat unconnected distractors while never displacing the top direct seed.
+                # Pure graph-expanded discovery: scale into the RRF band, explicitly capped
+                # below the strongest direct seed so a graph-only hit never displaces rank #1.
                 hop_penalty = 1 if graph_hop_map.get(nb, 1) == 1 else 2
-                path_score[nb] = (1.0 + 0.5 * gweight) * (1.0 / (RRF_K + grank + hop_penalty))
+                raw_g = (1.0 + 0.5 * gweight) * (1.0 / (RRF_K + grank + hop_penalty))
+                path_score[nb] = min(raw_g, top_direct * 0.98) if top_direct > 0.0 else raw_g
                 path_row[nb] = graph_row_map[nb]
                 path_hop[nb] = graph_hop_map[nb]
                 path_via[nb] = graph_via_map.get(nb, [])

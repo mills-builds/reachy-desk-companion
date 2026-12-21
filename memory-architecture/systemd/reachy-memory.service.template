@@ -1,11 +1,11 @@
 [Unit]
-Description=Reachy Desk Companion Local Memory Service (loopback 127.0.0.1:8771)
-After=local-fs.target
+Description=Reachy Desk Companion Local Memory Service (port 8771)
+After=network-online.target
 
 [Service]
 Type=simple
 WorkingDirectory=__REPO_DIR__/memory-architecture
-Environment=REACHY_MEMORY_BIND=127.0.0.1
+Environment=REACHY_MEMORY_BIND=__MEMORY_BIND__
 Environment=REACHY_MEMORY_PORT=8771
 Environment=REACHY_MEMORY_VAULT=__VAULT_DIR__
 Environment=REACHY_MEMORY_STATE=__HOME__/.reachy-memory

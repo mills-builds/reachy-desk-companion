@@ -43,6 +43,19 @@ def now_iso() -> str:
     return dt.datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+def _fsync_dir(path: Path) -> None:
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 def _ensure_dirs() -> None:
     PENDING_SYNC_DIR.mkdir(parents=True, exist_ok=True)
     SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
@@ -86,6 +99,7 @@ def queue_offline(kind: str, payload: dict) -> str:
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, PENDING_SYNC_DIR / (qid + ".json"))
+    _fsync_dir(PENDING_SYNC_DIR)
     return qid
 
 
@@ -236,22 +250,30 @@ def recover_unfinished_sessions() -> int:
             valid_lines: list[str] = []
             turn_count = 0
             try:
-                raw_lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+                # Split strictly on physical LF/CRLF bytes so Unicode line separators (U+2028/U+2029)
+                # inside JSON strings are never split into corrupt fragments.
+                raw_lines = [b.rstrip(b"\r").decode("utf-8", errors="replace") for b in p.read_bytes().split(b"\n")]
             except OSError:
                 continue
-            for raw in raw_lines:
-                s = raw.strip()
-                if not s:
-                    continue
+            non_empty = [ln for ln in raw_lines if ln.strip()]
+            corrupt_mid: list[str] = []
+            for idx, raw in enumerate(non_empty):
                 try:
-                    obj = json.loads(s)
+                    obj = json.loads(raw)
                 except json.JSONDecodeError:
-                    continue  # drop truncated/corrupt partial line from power loss
+                    if idx < len(non_empty) - 1:
+                        corrupt_mid.append(raw)
+                    continue  # drop truncated final line from power loss; quarantine mid-file corruption
                 if not isinstance(obj, dict):
                     continue
                 valid_lines.append(json.dumps(obj, ensure_ascii=False))
                 if obj.get("type") != "session":
                     turn_count += 1
+            if corrupt_mid:
+                try:
+                    p.with_name(p.stem + ".corrupt.jsonl").write_text("\n".join(corrupt_mid) + "\n", encoding="utf-8")
+                except OSError:
+                    pass
             if turn_count == 0:
                 p.unlink(missing_ok=True)
                 continue
@@ -263,7 +285,9 @@ def recover_unfinished_sessions() -> int:
                     f.flush()
                     os.fsync(f.fileno())
                 os.replace(tmp_path, done_path)
+                _fsync_dir(SESSIONS_DIR)
                 p.unlink(missing_ok=True)
+                _fsync_dir(SESSIONS_DIR)
                 recovered += 1
             except OSError:
                 tmp_path.unlink(missing_ok=True)

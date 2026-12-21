@@ -8,8 +8,13 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import signal
+import socket
 import sqlite3
+import subprocess
 import sys
+import time
+import urllib.request
 import tempfile
 import unittest
 from pathlib import Path
@@ -171,10 +176,7 @@ class TestGraphAwareRetrieval(unittest.TestCase):
         self.ix.reindex(force=True)
 
         # Close connection and corrupt the SQLite file on disk
-        conn = getattr(self.ix._tls, "conn", None)
-        if conn is not None:
-            conn.close()
-            self.ix._tls.conn = None
+        self.ix.close_thread_db()
         self.ix._schema_ready = False
         self.ix.DB_PATH.write_bytes(b"NOT A VALID SQLITE DATABASE" * 50)
 
@@ -185,6 +187,26 @@ class TestGraphAwareRetrieval(unittest.TestCase):
         self.assertTrue(len(corrupt_files) >= 1)
         res = self.ix.search("Recovery Test", scope="wiki", limit=3, use_vectors=False, graph_hops=2)
         self.assertEqual(res["count"], 1)
+
+
+
+    def test_schema_migration_backfills_links_on_existing_db(self):
+        wiki = self.vault / "Wiki"
+        (wiki / "a.md").write_text("# Alpha\nPoints to [[Beta]].\n", encoding="utf-8")
+        (wiki / "b.md").write_text("# Beta\nTarget note.\n", encoding="utf-8")
+        self.ix.reindex(force=True)
+
+        # Simulate an upgraded DB from main: clear links and remove schema_version while keeping files/mtimes intact
+        c = self.ix.db()
+        with c:
+            c.execute("DELETE FROM links")
+            c.execute("DELETE FROM meta WHERE k='schema_version'")
+        self.assertEqual(c.execute("SELECT COUNT(*) FROM links").fetchone()[0], 0)
+
+        # Incremental reindex (force=False) must detect missing schema_version and backfill all links
+        st = self.ix.reindex(force=False)
+        self.assertGreaterEqual(st["links"], 1)
+        self.assertEqual(c.execute("SELECT v FROM meta WHERE k='schema_version'").fetchone()[0], self.ix.SCHEMA_VERSION)
 
 
 class TestMultiRobotSelectiveReplication(unittest.TestCase):
@@ -349,6 +371,42 @@ class TestMultiRobotSelectiveReplication(unittest.TestCase):
             conn.close()
 
 
+
+    def test_no_index_invalidates_stale_db_and_verify_checks_sqlite(self):
+        (self.master_vault / "Reachy").mkdir(parents=True)
+        (self.master_vault / "Reachy" / "note.md").write_text("# Note\nInitial text.\n", encoding="utf-8")
+        manifest = self.ss.load_manifest(MEM_DIR / "manifests" / "reachy-office.json")
+        out_dir = self.root / "replica_noindex"
+
+        # 1) Build with index
+        r1 = self.ss.build_scoped_replica(self.master_vault, manifest, out_dir, build_index=True)
+        self.assertTrue((out_dir / "state" / "index.sqlite").is_file())
+        self.assertTrue(self.ss.verify_replica_integrity(out_dir, manifest)["ok"])
+
+        # 2) Update note & sync with --no-index: stale SQLite DB must be invalidated (removed)
+        (self.master_vault / "Reachy" / "note.md").write_text("# Note\nUpdated text.\n", encoding="utf-8")
+        r2 = self.ss.build_scoped_replica(self.master_vault, manifest, out_dir, build_index=False)
+        self.assertFalse(r2["unchanged"])
+        self.assertFalse((out_dir / "state" / "index.sqlite").exists())
+        self.assertTrue(self.ss.verify_replica_integrity(out_dir, manifest)["ok"])
+
+        # 3) Subsequent indexed sync on same revision must NOT short-circuit as unchanged — must rebuild index
+        r3 = self.ss.build_scoped_replica(self.master_vault, manifest, out_dir, build_index=True)
+        self.assertFalse(r3["unchanged"])
+        self.assertTrue((out_dir / "state" / "index.sqlite").is_file())
+        self.assertTrue(self.ss.verify_replica_integrity(out_dir, manifest)["ok"])
+
+        # 4) Tampering with SQLite index causes verify_replica_integrity() to fail
+        conn = sqlite3.connect(str(out_dir / "state" / "index.sqlite"))
+        try:
+            with conn:
+                conn.execute("UPDATE meta SET v='tampered' WHERE k='replica_revision'")
+        finally:
+            conn.close()
+        v_bad = self.ss.verify_replica_integrity(out_dir, manifest)
+        self.assertFalse(v_bad["ok"])
+
+
 class TestOnRobotHostingReadiness(unittest.TestCase):
     def test_bind_host_resolution(self):
         import memory_service as ms
@@ -359,13 +417,18 @@ class TestOnRobotHostingReadiness(unittest.TestCase):
         self.assertEqual(ms.resolve_bind_hosts("8.8.8.8"), ["127.0.0.1"])
         self.assertIn("127.0.0.1", ms.resolve_bind_hosts("auto"))
 
-    def test_systemd_template_hardened_for_loopback(self):
-        tpl = (MEM_DIR / "systemd" / "reachy-memory.service.template").read_text(encoding="utf-8")
-        self.assertIn("REACHY_MEMORY_BIND=127.0.0.1", tpl)
-        self.assertIn("REACHY_MEMORY_PORT=8771", tpl)
-        self.assertIn("After=local-fs.target", tpl)
-        self.assertIn("NoNewPrivileges=yes", tpl)
-        self.assertIn("MemoryMax=256M", tpl)
+    def test_systemd_templates_host_and_on_robot(self):
+        host_tpl = (MEM_DIR / "systemd" / "reachy-memory.service.template").read_text(encoding="utf-8")
+        self.assertIn("REACHY_MEMORY_BIND=__MEMORY_BIND__", host_tpl)
+        self.assertIn("After=network-online.target", host_tpl)
+        self.assertIn("NoNewPrivileges=yes", host_tpl)
+
+        pi_tpl = (MEM_DIR / "systemd" / "reachy-memory-on-robot.service.template").read_text(encoding="utf-8")
+        self.assertIn("REACHY_MEMORY_BIND=127.0.0.1", pi_tpl)
+        self.assertIn("REACHY_MEMORY_PORT=8771", pi_tpl)
+        self.assertIn("After=local-fs.target", pi_tpl)
+        self.assertIn("NoNewPrivileges=yes", pi_tpl)
+        self.assertIn("MemoryMax=256M", pi_tpl)
 
     def test_atomic_transcript_sink_crash_recovery(self):
         with tempfile.TemporaryDirectory(prefix="reachy_sink_test_") as td:
@@ -398,6 +461,88 @@ class TestOnRobotHostingReadiness(unittest.TestCase):
             lines = [json.loads(l) for l in done.read_text(encoding="utf-8").splitlines() if l.strip()]
             self.assertEqual(len(lines), 2)  # session header + 1 valid turn, truncated line stripped
             self.assertEqual(lines[1]["text"], "Remember my nozzle size")
+
+
+
+    def test_unicode_line_separators_preserved_in_transcript_recovery(self):
+        with tempfile.TemporaryDirectory(prefix="reachy_uni_test_") as td:
+            os.environ["REACHY_MEMORY_ROBOT_DIR"] = td
+            sys.path.insert(0, str(MEM_DIR / "robot"))
+            import _reachy_memory_client as client
+            client = importlib.reload(client)
+            client._ensure_dirs()
+            p = client.SESSIONS_DIR / "reachy_20261221_120100_u2028.jsonl"
+            text_with_ls = "Line one\u2028Line two\u2029Line three"
+            p.write_bytes((
+                json.dumps({"type": "session", "session_id": "reachy_20261221_120100_u2028"}, ensure_ascii=False) + "\n"
+                + json.dumps({"ts": "2026-12-21T12:01:05", "role": "user", "text": text_with_ls}, ensure_ascii=False) + "\n"
+            ).encode("utf-8"))
+            self.assertEqual(client.recover_unfinished_sessions(), 1)
+            done = client.SESSIONS_DIR / "reachy_20261221_120100_u2028.done.jsonl"
+            objs = [json.loads(b.decode("utf-8")) for b in done.read_bytes().split(b"\n") if b.strip()]
+            self.assertEqual(len(objs), 2)
+            self.assertEqual(objs[1]["text"], text_with_ls)
+
+    def test_subprocess_sigterm_clean_shutdown_and_wal_checkpoint(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = int(s.getsockname()[1])
+        with tempfile.TemporaryDirectory(prefix="reachy_sigterm_test_") as td:
+            root = Path(td)
+            vault = root / "vault"
+            state = root / "state"
+            (vault / "Wiki").mkdir(parents=True)
+            (vault / "Wiki" / "note.md").write_text("# Graceful\nShutdown test note.\n", encoding="utf-8")
+            env = dict(os.environ)
+            env.update({
+                "REACHY_MEMORY_VAULT": str(vault),
+                "REACHY_MEMORY_STATE": str(state),
+                "REACHY_MEMORY_FOLDERS": "Wiki",
+                "REACHY_MEMORY_BIND": "127.0.0.1",
+                "REACHY_MEMORY_PORT": str(port),
+                "REACHY_MEMORY_OLLAMA": "http://127.0.0.1:1",
+                "PYTHONDONTWRITEBYTECODE": "1",
+            })
+            proc = subprocess.Popen(
+                [sys.executable, str(MEM_DIR / "memory_service.py")],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                ready = False
+                for _ in range(100):
+                    if proc.poll() is not None:
+                        break
+                    try:
+                        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=0.5) as r:
+                            if r.status == 200:
+                                ready = True
+                                break
+                    except Exception:
+                        time.sleep(0.05)
+                self.assertTrue(ready, "memory_service did not start on loopback")
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/recall",
+                    data=json.dumps({"query": "Graceful", "fts_only": True, "graph_hops": 2}).encode("utf-8"),
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req, timeout=2.0) as r:
+                    body = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(body["count"], 1)
+                proc.send_signal(signal.SIGTERM)
+                rc = proc.wait(timeout=8)
+                self.assertEqual(rc, 0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            conn = sqlite3.connect(str(state / "index.sqlite"))
+            try:
+                self.assertEqual(conn.execute("PRAGMA quick_check").fetchone()[0], "ok")
+            finally:
+                conn.close()
 
 
 if __name__ == "__main__":

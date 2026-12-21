@@ -24,8 +24,12 @@ import re
 import sqlite3
 import stat
 import sys
+import shutil
 import tempfile
-import tomllib
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+    fcntl = None
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -147,6 +151,10 @@ def parse_manifest(data: dict) -> ScopeManifest:
 def load_manifest(path: Path) -> ScopeManifest:
     raw = path.read_bytes()
     if path.suffix.lower() == ".toml":
+        try:
+            import tomllib
+        except ModuleNotFoundError as exc:
+            raise RuntimeError("TOML manifests require Python 3.11+ (stdlib tomllib)") from exc
         data = tomllib.loads(raw.decode("utf-8"))
     else:
         data = json.loads(raw.decode("utf-8"))
@@ -162,12 +170,37 @@ def _atomic_write_text(path: Path, text: str) -> None:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_name, path)
+        ix._fsync_dir(path.parent)
     except Exception:
         try:
             os.unlink(tmp_name)
         except OSError:
             pass
         raise
+
+
+class _ReplicaLock:
+    """Advisory exclusive file lock serializing replica publication on POSIX hosts."""
+
+    def __init__(self, lock_path: Path) -> None:
+        self._path = lock_path
+        self._fd: int | None = None
+
+    def __enter__(self):
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._fd = os.open(str(self._path), os.O_CREAT | os.O_RDWR, 0o600)
+        if fcntl is not None:
+            fcntl.flock(self._fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *_exc):
+        if self._fd is not None:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(self._fd, fcntl.LOCK_UN)
+            finally:
+                os.close(self._fd)
+                self._fd = None
 
 
 def _read_retracted_file(path: Path) -> dict:
@@ -304,42 +337,34 @@ def _sanitize_wikilinks(text: str, permitted_keys: set[str]) -> tuple[str, int]:
     return ix._WIKI_LINK_ANY.sub(_replace, text), redacted
 
 
-def _build_scoped_sqlite_index(db_path: Path, notes: list[dict]) -> dict:
-    """Build a fresh, deterministic SQLite FTS5 + wikilink-graph index strictly over the exported slice."""
+def _build_scoped_sqlite_index(db_path: Path, notes: list[dict], revision: str) -> dict:
+    """Build a fresh, self-contained SQLite FTS5 + wikilink-graph index in DELETE mode inside staging."""
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_db = db_path.with_suffix(".sqlite.tmp")
-    for suffix in ("", "-wal", "-shm"):
-        p = Path(str(tmp_db) + suffix)
-        if p.exists():
-            p.unlink()
+    if db_path.exists():
+        db_path.unlink()
 
-    conn = sqlite3.connect(str(tmp_db), timeout=10)
+    conn = sqlite3.connect(str(db_path), timeout=10)
     conn.row_factory = sqlite3.Row
     try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
+        # Use DELETE journal mode while building the immutable staged file so no -wal/-shm sidecars exist.
+        conn.execute("PRAGMA journal_mode=DELETE")
+        conn.execute("PRAGMA synchronous=FULL")
         conn.executescript(ix.SCHEMA)
         with conn:
             for n in notes:
                 ix.index_file(conn, n["root_key"], n["rel_folder"], n["content"], n["mtime"], force=True)
             links_resolved = ix.resolve_links(conn)
             conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('last_index', ?)", (ix.now_iso(),))
-        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('schema_version', ?)", (ix.SCHEMA_VERSION,))
+            conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('replica_revision', ?)", (revision,))
+        chk = conn.execute("PRAGMA quick_check").fetchone()
+        if not chk or chk[0] != "ok":
+            raise sqlite3.DatabaseError("staged index quick_check failed")
         chunks = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
         files = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
     finally:
         conn.close()
-
-    # Remove stale WAL/SHM from destination before atomic swap of the main DB file.
-    for suffix in ("-wal", "-shm"):
-        old_sidecar = Path(str(db_path) + suffix)
-        if old_sidecar.exists():
-            old_sidecar.unlink()
-    os.replace(tmp_db, db_path)
-    for suffix in ("-wal", "-shm"):
-        tmp_sidecar = Path(str(tmp_db) + suffix)
-        if tmp_sidecar.exists():
-            tmp_sidecar.unlink()
+    ix._fsync_dir(db_path.parent)
     return {"files": files, "chunks": chunks, "links": links_resolved}
 
 
@@ -466,71 +491,123 @@ def build_scoped_replica(
             "content": sanitized,
         })
 
-    # Step 3: Deterministic revision check for fast idempotent syncs.
-    revision = compute_revision(manifest, exported, retracted)
-    prev_meta = None
-    if meta_path.is_file():
-        try:
-            prev_meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            prev_meta = None
+    # Step 3 & 4: Serialize publication under an exclusive lock, build complete generation in staging,
+    # then atomically publish the new generation (never modifying live SQLite sidecars in place).
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with _ReplicaLock(output_dir / ".sync.lock"):
+        revision = compute_revision(manifest, exported, retracted)
+        prev_meta = None
+        if meta_path.is_file():
+            try:
+                prev_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError):
+                prev_meta = None
 
-    db_path = state_out / "index.sqlite"
-    if (
-        isinstance(prev_meta, dict)
-        and prev_meta.get("revision") == revision
-        and (state_out / "retracted_ids.json").is_file()
-        and (not build_index or db_path.is_file())
-    ):
-        return {
-            "ok": True,
+        db_path = state_out / "index.sqlite"
+        index_ready = (
+            (not build_index and prev_meta is not None and prev_meta.get("index_revision") is None and not db_path.exists())
+            or (
+                build_index
+                and prev_meta is not None
+                and prev_meta.get("index_revision") == revision
+                and prev_meta.get("index_schema_version") == ix.SCHEMA_VERSION
+                and db_path.is_file()
+            )
+        )
+        if (
+            isinstance(prev_meta, dict)
+            and prev_meta.get("revision") == revision
+            and (state_out / "retracted_ids.json").is_file()
+            and index_ready
+        ):
+            return {
+                "ok": True,
+                "robot_id": manifest.robot_id,
+                "revision": revision,
+                "unchanged": True,
+                "file_count": len(exported),
+                "redacted_links": redacted_links,
+                "redacted_secrets": redacted_secrets,
+                "retracted_suppressed": retracted_suppressed,
+                "tombstone_count": len(retracted["ids"]) + len(retracted["queries"]),
+                "output_dir": str(output_dir),
+            }
+
+        # Stage the complete generation in a sibling temp directory before publishing.
+        stage_dir = Path(tempfile.mkdtemp(prefix=f".staging_{revision[:12]}_", dir=str(output_dir)))
+        stage_vault = stage_dir / "vault"
+        stage_state = stage_dir / "state"
+        stage_vault.mkdir(parents=True, exist_ok=True)
+        stage_state.mkdir(parents=True, exist_ok=True)
+        try:
+            for n in exported:
+                _atomic_write_text(stage_vault / n["rel_vault"], n["content"])
+            _atomic_write_text(
+                stage_state / "retracted_ids.json",
+                json.dumps(retracted, ensure_ascii=False, indent=2) + "\n",
+            )
+            index_stats = None
+            if build_index:
+                index_stats = _build_scoped_sqlite_index(stage_state / "index.sqlite", exported, revision)
+
+            # Publish immutable generation directory cleanly.
+            gen_dir = output_dir / "generations" / revision[:16]
+            gen_dir.parent.mkdir(parents=True, exist_ok=True)
+            if gen_dir.exists():
+                shutil.rmtree(gen_dir)
+            os.replace(stage_dir, gen_dir)
+            ix._fsync_dir(gen_dir.parent)
+        except Exception:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            raise
+
+        # Publish vault and state cleanly into output_dir/vault and output_dir/state.
+        vault_out.mkdir(parents=True, exist_ok=True)
+        state_out.mkdir(parents=True, exist_ok=True)
+        keep_paths: set[str] = set()
+        for n in exported:
+            _atomic_write_text(vault_out / n["rel_vault"], n["content"])
+            keep_paths.add(n["rel_vault"])
+        pruned = _prune_stale_files(vault_out, keep_paths)
+        _atomic_write_text(
+            state_out / "retracted_ids.json",
+            json.dumps(retracted, ensure_ascii=False, indent=2) + "\n",
+        )
+        if build_index:
+            tmp_pub = state_out / f"index.{revision[:12]}.tmp"
+            shutil.copy2(gen_dir / "state" / "index.sqlite", tmp_pub)
+            with open(tmp_pub, "rb") as f:
+                os.fsync(f.fileno())
+            os.replace(tmp_pub, db_path)
+            ix._fsync_dir(state_out)
+        else:
+            if db_path.exists():
+                db_path.unlink()
+                ix._fsync_dir(state_out)
+
+        meta = {
+            "schema_version": 1,
             "robot_id": manifest.robot_id,
+            "writer_role": manifest.writer_role,
+            "gatekeeper": manifest.gatekeeper,
+            "allowed_folders": list(manifest.allowed_folders),
+            "allowed_tags": list(manifest.allowed_tags),
+            "denied_tags": list(manifest.denied_tags),
             "revision": revision,
-            "unchanged": True,
+            "generation": str(gen_dir.relative_to(output_dir)),
+            "index_revision": revision if build_index else None,
+            "index_schema_version": ix.SCHEMA_VERSION if build_index else None,
             "file_count": len(exported),
+            "pruned_files": pruned,
             "redacted_links": redacted_links,
             "redacted_secrets": redacted_secrets,
             "retracted_suppressed": retracted_suppressed,
             "tombstone_count": len(retracted["ids"]) + len(retracted["queries"]),
-            "output_dir": str(output_dir),
+            "index": index_stats,
+            "built_at": ix.now_iso(),
         }
-
-    # Step 4: Atomically write exported slice, tombstones, scoped index, and replica metadata.
-    vault_out.mkdir(parents=True, exist_ok=True)
-    state_out.mkdir(parents=True, exist_ok=True)
-    keep_paths: set[str] = set()
-    for n in exported:
-        dst = vault_out / n["rel_vault"]
-        _atomic_write_text(dst, n["content"])
-        keep_paths.add(n["rel_vault"])
-    pruned = _prune_stale_files(vault_out, keep_paths)
-
-    _atomic_write_text(state_out / "retracted_ids.json", json.dumps(retracted, ensure_ascii=False, indent=2) + "\n")
-
-    index_stats = None
-    if build_index:
-        index_stats = _build_scoped_sqlite_index(db_path, exported)
-
-    meta = {
-        "schema_version": 1,
-        "robot_id": manifest.robot_id,
-        "writer_role": manifest.writer_role,
-        "gatekeeper": manifest.gatekeeper,
-        "allowed_folders": list(manifest.allowed_folders),
-        "allowed_tags": list(manifest.allowed_tags),
-        "denied_tags": list(manifest.denied_tags),
-        "revision": revision,
-        "file_count": len(exported),
-        "pruned_files": pruned,
-        "redacted_links": redacted_links,
-        "redacted_secrets": redacted_secrets,
-        "retracted_suppressed": retracted_suppressed,
-        "tombstone_count": len(retracted["ids"]) + len(retracted["queries"]),
-        "index": index_stats,
-        "built_at": ix.now_iso(),
-    }
-    _atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
-    return dict(meta, ok=True, unchanged=False, output_dir=str(output_dir))
+        _atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
+        return dict(meta, ok=True, unchanged=False, output_dir=str(output_dir))
 
 
 def verify_replica_integrity(output_dir: Path, manifest: ScopeManifest) -> dict:
@@ -555,8 +632,50 @@ def verify_replica_integrity(output_dir: Path, manifest: ScopeManifest) -> dict:
             rel = p.relative_to(vault_out).as_posix()
             notes.append({"rel_vault": rel, "content": p.read_text(encoding="utf-8")})
     actual_rev = compute_revision(manifest, notes, retracted)
-    ok = actual_rev == meta.get("revision")
-    return {"ok": ok, "expected_revision": meta.get("revision"), "actual_revision": actual_rev, "file_count": len(notes)}
+    if actual_rev != meta.get("revision"):
+        return {
+            "ok": False,
+            "error": "revision mismatch",
+            "expected_revision": meta.get("revision"),
+            "actual_revision": actual_rev,
+            "file_count": len(notes),
+        }
+
+    # Verify SQLite index consistency when an index is expected.
+    db_path = state_out / "index.sqlite"
+    expected_idx_rev = meta.get("index_revision")
+    if expected_idx_rev is not None:
+        if not db_path.is_file():
+            return {"ok": False, "error": "expected index.sqlite missing"}
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+            try:
+                chk = conn.execute("PRAGMA quick_check").fetchone()
+                if not chk or chk[0] != "ok":
+                    return {"ok": False, "error": "index.sqlite quick_check failed"}
+                rev_row = conn.execute("SELECT v FROM meta WHERE k='replica_revision'").fetchone()
+                if not rev_row or rev_row[0] != expected_idx_rev:
+                    return {"ok": False, "error": "index.sqlite replica_revision mismatch"}
+                indexed_paths = {r[0] for r in conn.execute("SELECT path FROM files")}
+            finally:
+                conn.close()
+        except sqlite3.Error as exc:
+            return {"ok": False, "error": f"index.sqlite error: {exc}"}
+        expected_paths = set()
+        for n in notes:
+            rel_vault = n["rel_vault"]
+            matched_root = None
+            for folder in manifest.allowed_folders:
+                prefix = folder + "/"
+                if rel_vault.startswith(prefix):
+                    matched_root = (folder.lower(), rel_vault[len(prefix):])
+                    break
+            if matched_root is not None:
+                expected_paths.add(matched_root[0] + ":" + matched_root[1])
+        if indexed_paths != expected_paths:
+            return {"ok": False, "error": "index.sqlite file set mismatch"}
+
+    return {"ok": True, "expected_revision": meta.get("revision"), "actual_revision": actual_rev, "file_count": len(notes)}
 
 
 def main(argv: list[str] | None = None) -> int:

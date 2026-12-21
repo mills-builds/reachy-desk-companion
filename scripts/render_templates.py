@@ -53,6 +53,7 @@ def main() -> int:
         "__EINK_PORT__": cfg.get("host.eink_port", "8770"),
         "__EINK_SERIAL_PORT__": cfg.get("host.eink_serial_port", ""),
         "YOUR_HOST_LAN_IP": cfg.get("host.lan_ip", "127.0.0.1"),
+        "__MEMORY_BIND__": cfg.get("host.memory_bind", "auto"),
     }
 
     templates = sorted(REPO.rglob("*.template"))

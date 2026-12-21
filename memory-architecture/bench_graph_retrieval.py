@@ -331,12 +331,17 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Benchmark flat BM25/RRF vs. 1-2 hop graph-aware retrieval.")
     ap.add_argument("--iters", type=int, default=30, help="Warm timing iterations per query (default 30).")
     ap.add_argument("--json", action="store_true", help="Print machine-readable JSON output.")
+    ap.add_argument("--strict", action="store_true", help="Exit nonzero if tombstone leaks occur or 2-hop recall regresses below flat.")
     args = ap.parse_args()
 
     report = run_benchmark(iters=max(1, args.iters))
+    strict_fail = (
+        any(report['results'][k]['tombstone_leaks'] > 0 for k in ('hops_0', 'hops_1', 'hops_2'))
+        or report['results']['hops_2']['recall_at_3'] < report['results']['hops_0']['recall_at_3']
+    )
     if args.json:
         print(json.dumps(report, indent=2))
-        return 0
+        return 1 if (args.strict and strict_fail) else 0
 
     c = report["corpus"]
     print(f"Graph Retrieval Benchmark ({c['files']} notes, {c['resolved_links']} resolved [[wikilinks]], {c['queries']} multi-hop queries)")
@@ -348,7 +353,7 @@ def main() -> int:
             f"{label:<16} {m['recall_at_3']*100:>9.1f}% {m['hit_at_1']*100:>7.1f}% "
             f"{m['mrr']:>8.3f} {m['p50_ms']:>10.3f} {m['p95_ms']:>10.3f} {m['tombstone_leaks']:>7d}"
         )
-    return 0
+    return 1 if (args.strict and strict_fail) else 0
 
 
 if __name__ == "__main__":

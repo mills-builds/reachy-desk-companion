@@ -1,0 +1,24 @@
+[Unit]
+Description=Reachy Desk Companion On-Robot Memory Service (loopback 127.0.0.1:8771)
+After=local-fs.target
+
+[Service]
+Type=simple
+WorkingDirectory=__REPO_DIR__/memory-architecture
+Environment=REACHY_MEMORY_BIND=127.0.0.1
+Environment=REACHY_MEMORY_PORT=8771
+Environment=REACHY_MEMORY_VAULT=__VAULT_DIR__
+Environment=REACHY_MEMORY_STATE=__HOME__/.reachy-memory
+Environment=REACHY_MEMORY_GRAPH_HOPS=2
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=__REPO_DIR__/memory-architecture/.venv/bin/python __REPO_DIR__/memory-architecture/memory_service.py
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+NoNewPrivileges=yes
+UMask=0077
+MemoryMax=256M
+
+[Install]
+WantedBy=default.target

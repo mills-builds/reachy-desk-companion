@@ -32,7 +32,7 @@ Replaces Reachy's stock 60-fact flat memory with a 100% local memory service (LA
   ```
 
 ## On-Robot Hosting (`127.0.0.1:8771` Loopback)
-- Set `REACHY_MEMORY_BIND=127.0.0.1` (configured by default in `systemd/reachy-memory.service.template`) to bind strictly on loopback with no LAN exposure, offline-safe `After=local-fs.target`, graceful `SIGTERM` WAL checkpointing, automatic corrupt-DB quarantine/rebuild, and atomic crash-safe `TranscriptSink` session recovery.
+- Set `REACHY_MEMORY_BIND=127.0.0.1` (use `systemd/reachy-memory-on-robot.service.template` on the Pi; `systemd/reachy-memory.service.template` preserves LAN+loopback `auto` binding for Linux host setups) to bind strictly on loopback with no LAN exposure, offline-safe `After=local-fs.target`, graceful `SIGTERM` WAL checkpointing, automatic corrupt-DB quarantine/rebuild, and atomic crash-safe `TranscriptSink` session recovery.
 - Run the stdlib-only on-device resource and concurrent loopback benchmark (measures Linux RSS/PSS, SQLite WAL footprint, and concurrent query p50/p95 latency):
   ```bash
   python3 memory-architecture/bench_on_device.py --notes 80 --workers 4 --requests 160

@@ -290,6 +290,7 @@ def main() -> int:
     ap.add_argument("--workers", type=int, default=4, help="Concurrent HTTP client threads (default 4).")
     ap.add_argument("--requests", type=int, default=160, help="Requests per recall mode (default 160).")
     ap.add_argument("--json", action="store_true", help="Print JSON output.")
+    ap.add_argument("--strict", action="store_true", help="Exit nonzero if any concurrent request fails.")
     args = ap.parse_args()
 
     report = run_benchmark(
@@ -297,9 +298,10 @@ def main() -> int:
         workers=max(1, args.workers),
         requests_per_mode=max(20, args.requests),
     )
+    strict_fail = any(report['concurrent_recall'][k]['errors'] > 0 for k in ('hops_0', 'hops_2'))
     if args.json:
         print(json.dumps(report, indent=2))
-        return 0
+        return 1 if (args.strict and strict_fail) else 0
 
     m = report["memory_kb"]["after_load"]
     fp = report["sqlite_footprint_bytes"]["after_load"]
@@ -320,7 +322,7 @@ def main() -> int:
             f"{label:<28} workers={r['workers']} reqs={r['requests']} err={r['errors']} "
             f"p50={r['p50_ms']:.2f} ms p95={r['p95_ms']:.2f} ms qps={r['qps']:.1f}"
         )
-    return 0
+    return 1 if (args.strict and strict_fail) else 0
 
 
 if __name__ == "__main__":

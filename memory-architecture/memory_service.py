@@ -417,7 +417,7 @@ def main() -> None:
     ix.ollama_ready(max_age=0.0)
     st = ix.reindex()
     log("initial index: " + json.dumps(st))
-    ix.start_background()
+    bg_thread = ix.start_background()
     hosts = resolve_bind_hosts()
     servers = []
     for host in hosts:
@@ -455,12 +455,21 @@ def main() -> None:
         servers[0].serve_forever()
     finally:
         ix._bg_stop.set()
+        for s in servers[1:]:
+            try:
+                s.shutdown()
+            except Exception:
+                pass
+        for t in threads:
+            t.join(timeout=5.0)
+        bg_thread.join(timeout=5.0)
         for s in servers:
             try:
                 s.server_close()
             except OSError:
                 pass
         ix.checkpoint_wal()
+        ix.close_thread_db()
 
 
 if __name__ == "__main__":
