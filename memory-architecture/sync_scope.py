@@ -227,10 +227,19 @@ def _read_retracted_file(path: Path) -> dict:
     d = json.loads(raw)
     if not isinstance(d, dict):
         raise ValueError(f"malformed retracted_ids.json (expected JSON object): {path}")
+    raw_ids = d.get("ids", [])
+    raw_queries = d.get("queries", [])
+    raw_retractions = d.get("retractions", [])
+    if not isinstance(raw_ids, list) or not all(isinstance(x, str) and x for x in raw_ids):
+        raise ValueError(f"malformed 'ids' in retracted_ids.json: {path}")
+    if not isinstance(raw_queries, list) or not all(isinstance(x, str) and x for x in raw_queries):
+        raise ValueError(f"malformed 'queries' in retracted_ids.json: {path}")
+    if not isinstance(raw_retractions, list) or not all(isinstance(x, dict) for x in raw_retractions):
+        raise ValueError(f"malformed 'retractions' in retracted_ids.json: {path}")
     return {
-        "ids": [x for x in d.get("ids", []) if isinstance(x, str) and x],
-        "queries": [x for x in d.get("queries", []) if isinstance(x, str) and x],
-        "retractions": [x for x in d.get("retractions", []) if isinstance(x, dict)],
+        "ids": list(raw_ids),
+        "queries": list(raw_queries),
+        "retractions": list(raw_retractions),
     }
 
 
@@ -605,15 +614,17 @@ def build_scoped_replica(
         # Step 5: Publish atomically via a single current pointer swap.
         # Stable top-level symlinks (vault, state, replica_meta.json) delegate through current
         # so readers always see a 100% consistent snapshot of vault + tombstones + SQLite index + metadata.
+        # Refuse to destroy pre-existing non-symlink paths (e.g. a legacy live state directory).
+        for name, target in (("vault", "current/vault"), ("state", "current/state"), ("replica_meta.json", "current/replica_meta.json")):
+            link = output_dir / name
+            if link.exists() and not link.is_symlink():
+                raise RuntimeError(
+                    f"refusing to replace non-symlink path {link}; point sync_scope at a fresh generation output_dir"
+                )
         _atomic_symlink(current_link, f"generations/{gen_name}")
         for name, target in (("vault", "current/vault"), ("state", "current/state"), ("replica_meta.json", "current/replica_meta.json")):
             link = output_dir / name
             if not (link.is_symlink() and os.readlink(link) == target):
-                if link.exists() and not link.is_symlink():
-                    if link.is_dir():
-                        shutil.rmtree(link)
-                    else:
-                        link.unlink()
                 _atomic_symlink(link, target)
 
         return dict(meta, ok=True, unchanged=False, output_dir=str(output_dir))
