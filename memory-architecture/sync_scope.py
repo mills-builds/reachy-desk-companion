@@ -234,7 +234,10 @@ def _read_retracted_file(path: Path) -> dict:
         raise ValueError(f"malformed 'ids' in retracted_ids.json: {path}")
     if not isinstance(raw_queries, list) or not all(isinstance(x, str) and x for x in raw_queries):
         raise ValueError(f"malformed 'queries' in retracted_ids.json: {path}")
-    if not isinstance(raw_retractions, list) or not all(isinstance(x, dict) for x in raw_retractions):
+    if not isinstance(raw_retractions, list) or not all(
+        isinstance(x, dict) and isinstance(x.get("id"), str) and bool(x.get("id"))
+        for x in raw_retractions
+    ):
         raise ValueError(f"malformed 'retractions' in retracted_ids.json: {path}")
     return {
         "ids": list(raw_ids),
@@ -256,8 +259,9 @@ def _merge_retracted(master_state_dir: Path | None, target_state_dir: Path) -> d
     for s in sources:
         for entry in s["retractions"]:
             rid = entry.get("id")
-            if isinstance(rid, str) and rid:
-                ret_by_id[rid] = entry
+            if not isinstance(rid, str) or not rid:
+                raise ValueError("malformed retraction entry missing non-empty string 'id'")
+            ret_by_id[rid] = entry
     retractions = [ret_by_id[k] for k in sorted(ret_by_id)]
     return {"ids": ids, "queries": queries, "retractions": retractions}
 
