@@ -318,6 +318,8 @@ class _BodyError(ValueError):
 class FastHTTPServer(ThreadingHTTPServer):
     request_queue_size = 32
     allow_reuse_address = True
+    daemon_threads = False
+    block_on_close = True
 
 
 class H(BaseHTTPRequestHandler):

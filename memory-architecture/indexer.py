@@ -369,9 +369,8 @@ _schema_lock = threading.Lock()
 _CORRUPT_MARKERS = (
     "database disk image is malformed",
     "file is not a database",
+    "malformed database schema",
     "quick_check failed",
-    "malformed",
-    "corrupt",
 )
 
 

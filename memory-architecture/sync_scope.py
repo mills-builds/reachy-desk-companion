@@ -26,6 +26,7 @@ import stat
 import sys
 import shutil
 import tempfile
+import uuid
 try:
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX
@@ -203,18 +204,34 @@ class _ReplicaLock:
                 self._fd = None
 
 
-def _read_retracted_file(path: Path) -> dict:
+def _atomic_symlink(link_path: Path, target: str) -> None:
+    """Atomically create or update a symlink via a sibling temp symlink + os.replace + dir fsync."""
+    tmp_link = link_path.parent / f".{link_path.name}.{uuid.uuid4().hex[:8]}.tmp"
+    os.symlink(target, tmp_link)
     try:
-        d = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(d, dict):
-            return {
-                "ids": [x for x in d.get("ids", []) if isinstance(x, str) and x],
-                "queries": [x for x in d.get("queries", []) if isinstance(x, str) and x],
-                "retractions": [x for x in d.get("retractions", []) if isinstance(x, dict)],
-            }
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
-        pass
-    return {"ids": [], "queries": [], "retractions": []}
+        os.replace(tmp_link, link_path)
+    except Exception:
+        try:
+            tmp_link.unlink()
+        except OSError:
+            pass
+        raise
+    ix._fsync_dir(link_path.parent)
+
+
+def _read_retracted_file(path: Path) -> dict:
+    """Read retracted_ids.json; returns empty only if absent, fails closed on corrupt/unreadable files."""
+    if not path.exists():
+        return {"ids": [], "queries": [], "retractions": []}
+    raw = path.read_text(encoding="utf-8")
+    d = json.loads(raw)
+    if not isinstance(d, dict):
+        raise ValueError(f"malformed retracted_ids.json (expected JSON object): {path}")
+    return {
+        "ids": [x for x in d.get("ids", []) if isinstance(x, str) and x],
+        "queries": [x for x in d.get("queries", []) if isinstance(x, str) and x],
+        "retractions": [x for x in d.get("retractions", []) if isinstance(x, dict)],
+    }
 
 
 def _merge_retracted(master_state_dir: Path | None, target_state_dir: Path) -> dict:
@@ -414,87 +431,88 @@ def build_scoped_replica(
     master_state_dir: Path | None = None,
     build_index: bool = True,
 ) -> dict:
-    """Build or update a deterministic, read-only scoped replica for a single robot."""
+    """Build or update a deterministic, immutable-generation read-only replica for a single robot."""
     master_vault = master_vault.expanduser()
     output_dir = output_dir.expanduser()
-    vault_out = output_dir / "vault"
-    state_out = output_dir / "state"
-    meta_path = output_dir / "replica_meta.json"
+    output_dir.mkdir(parents=True, exist_ok=True)
 
-    retracted = _merge_retracted(master_state_dir, state_out)
-    rq = ix.retracted_matchers(retracted)
-    rids = [i for i in retracted.get("ids", []) if isinstance(i, str) and i]
+    # Acquire exclusive lock BEFORE reading tombstones or metadata so concurrent syncs cannot race.
+    with _ReplicaLock(output_dir / ".sync.lock"):
+        current_link = output_dir / "current"
+        state_out = output_dir / "state"
+        meta_path = output_dir / "replica_meta.json"
 
-    # Step 1: Collect allowlisted, tag-permitted, non-retracted notes.
-    candidates: list[dict] = []
-    retracted_suppressed = 0
-    for folder_rel in manifest.allowed_folders:
-        root_key = folder_rel.lower()
-        for rel_folder, raw_text, mtime in _iter_vault_folder_safe(master_vault, folder_rel, manifest.max_file_bytes):
-            fname = Path(rel_folder).name
-            if not manifest.include_wake_brief and fname.lower() == "wake-brief.md":
-                continue
-            title, tags, body = ix.parse_markdown(raw_text, Path(rel_folder).stem.replace("-", " "))
-            if not _tag_permitted(tags, fname, manifest):
-                continue
+        retracted = _merge_retracted(master_state_dir, state_out)
+        rq = ix.retracted_matchers(retracted)
+        rids = [i for i in retracted.get("ids", []) if isinstance(i, str) and i]
 
-            text = raw_text
-            if rq or rids:
-                if fname.lower() in _LINE_FILTER_FILES:
-                    kept_lines = []
-                    dropped_any = False
-                    for line in text.splitlines():
-                        if ix.is_retracted_text(ix.norm(line), rq) or any(i in line for i in rids):
-                            dropped_any = True
+        # Step 1: Collect allowlisted, tag-permitted, non-retracted notes.
+        candidates: list[dict] = []
+        retracted_suppressed = 0
+        for folder_rel in manifest.allowed_folders:
+            root_key = folder_rel.lower()
+            for rel_folder, raw_text, mtime in _iter_vault_folder_safe(master_vault, folder_rel, manifest.max_file_bytes):
+                fname = Path(rel_folder).name
+                if not manifest.include_wake_brief and fname.lower() == "wake-brief.md":
+                    continue
+                title, tags, body = ix.parse_markdown(raw_text, Path(rel_folder).stem.replace("-", " "))
+                if not _tag_permitted(tags, fname, manifest):
+                    continue
+
+                text = raw_text
+                if rq or rids:
+                    if fname.lower() in _LINE_FILTER_FILES:
+                        kept_lines = []
+                        dropped_any = False
+                        for line in text.splitlines():
+                            if ix.is_retracted_text(ix.norm(line), rq) or any(i in line for i in rids):
+                                dropped_any = True
+                                continue
+                            kept_lines.append(line)
+                        if dropped_any:
+                            retracted_suppressed += 1
+                        text = "\n".join(kept_lines).strip()
+                        if not text:
                             continue
-                        kept_lines.append(line)
-                    if dropped_any:
-                        retracted_suppressed += 1
-                    text = "\n".join(kept_lines).strip()
-                    if not text:
-                        continue
-                else:
-                    prose_no_links = ix._WIKI_LINK_ANY.sub(" ", body)
-                    blob = ix.norm(title + " " + prose_no_links)
-                    if ix.is_retracted_text(blob, rq) or any(i in prose_no_links for i in rids):
-                        retracted_suppressed += 1
-                        continue
+                    else:
+                        prose_no_links = ix._WIKI_LINK_ANY.sub(" ", body)
+                        blob = ix.norm(title + " " + prose_no_links)
+                        if ix.is_retracted_text(blob, rq) or any(i in prose_no_links for i in rids):
+                            retracted_suppressed += 1
+                            continue
 
-            rel_vault = f"{folder_rel}/{rel_folder}"
-            candidates.append({
-                "root_key": root_key,
-                "folder_rel": folder_rel,
-                "rel_folder": rel_folder,
-                "rel_vault": rel_vault,
-                "title": title,
-                "tags": tags,
-                "raw_text": text,
-                "mtime": mtime,
+                rel_vault = f"{folder_rel}/{rel_folder}"
+                candidates.append({
+                    "root_key": root_key,
+                    "folder_rel": folder_rel,
+                    "rel_folder": rel_folder,
+                    "rel_vault": rel_vault,
+                    "title": title,
+                    "tags": tags,
+                    "raw_text": text,
+                    "mtime": mtime,
+                })
+
+        # Step 2: Sanitize out-of-scope [[wikilinks]] and redact secrets.
+        permitted_keys = _build_permitted_link_keys(candidates)
+        exported: list[dict] = []
+        redacted_links = 0
+        redacted_secrets = 0
+        for c in sorted(candidates, key=lambda x: x["rel_vault"]):
+            sanitized, link_hits = _sanitize_wikilinks(c["raw_text"], permitted_keys)
+            sanitized, secret_hits = fv.redact_secrets(sanitized)
+            redacted_links += link_hits
+            redacted_secrets += secret_hits
+            exported.append({
+                "root_key": c["root_key"],
+                "rel_folder": c["rel_folder"],
+                "rel_vault": c["rel_vault"],
+                "title": c["title"],
+                "mtime": c["mtime"],
+                "content": sanitized,
             })
 
-    # Step 2: Sanitize out-of-scope [[wikilinks]] and redact secrets.
-    permitted_keys = _build_permitted_link_keys(candidates)
-    exported: list[dict] = []
-    redacted_links = 0
-    redacted_secrets = 0
-    for c in sorted(candidates, key=lambda x: x["rel_vault"]):
-        sanitized, link_hits = _sanitize_wikilinks(c["raw_text"], permitted_keys)
-        sanitized, secret_hits = fv.redact_secrets(sanitized)
-        redacted_links += link_hits
-        redacted_secrets += secret_hits
-        exported.append({
-            "root_key": c["root_key"],
-            "rel_folder": c["rel_folder"],
-            "rel_vault": c["rel_vault"],
-            "title": c["title"],
-            "mtime": c["mtime"],
-            "content": sanitized,
-        })
-
-    # Step 3 & 4: Serialize publication under an exclusive lock, build complete generation in staging,
-    # then atomically publish the new generation (never modifying live SQLite sidecars in place).
-    output_dir.mkdir(parents=True, exist_ok=True)
-    with _ReplicaLock(output_dir / ".sync.lock"):
+        # Step 3: Deterministic revision & index-revision fast path.
         revision = compute_revision(manifest, exported, retracted)
         prev_meta = None
         if meta_path.is_file():
@@ -533,12 +551,17 @@ def build_scoped_replica(
                 "output_dir": str(output_dir),
             }
 
-        # Stage the complete generation in a sibling temp directory before publishing.
-        stage_dir = Path(tempfile.mkdtemp(prefix=f".staging_{revision[:12]}_", dir=str(output_dir)))
+        # Step 4: Build complete immutable generation in a unique staging directory.
+        # Existing generations (and any live SQLite WAL/SHM handles open against them) are NEVER mutated.
+        gens_root = output_dir / "generations"
+        gens_root.mkdir(parents=True, exist_ok=True)
+        gen_name = f"{revision[:16]}_{uuid.uuid4().hex[:8]}"
+        stage_dir = Path(tempfile.mkdtemp(prefix=f".staging_{revision[:12]}_", dir=str(gens_root)))
         stage_vault = stage_dir / "vault"
         stage_state = stage_dir / "state"
         stage_vault.mkdir(parents=True, exist_ok=True)
         stage_state.mkdir(parents=True, exist_ok=True)
+
         try:
             for n in exported:
                 _atomic_write_text(stage_vault / n["rel_vault"], n["content"])
@@ -550,63 +573,49 @@ def build_scoped_replica(
             if build_index:
                 index_stats = _build_scoped_sqlite_index(stage_state / "index.sqlite", exported, revision)
 
-            # Publish immutable generation directory cleanly.
-            gen_dir = output_dir / "generations" / revision[:16]
-            gen_dir.parent.mkdir(parents=True, exist_ok=True)
-            if gen_dir.exists():
-                shutil.rmtree(gen_dir)
+            meta = {
+                "schema_version": 1,
+                "robot_id": manifest.robot_id,
+                "writer_role": manifest.writer_role,
+                "gatekeeper": manifest.gatekeeper,
+                "allowed_folders": list(manifest.allowed_folders),
+                "allowed_tags": list(manifest.allowed_tags),
+                "denied_tags": list(manifest.denied_tags),
+                "revision": revision,
+                "generation": f"generations/{gen_name}",
+                "index_revision": revision if build_index else None,
+                "index_schema_version": ix.SCHEMA_VERSION if build_index else None,
+                "file_count": len(exported),
+                "redacted_links": redacted_links,
+                "redacted_secrets": redacted_secrets,
+                "retracted_suppressed": retracted_suppressed,
+                "tombstone_count": len(retracted["ids"]) + len(retracted["queries"]),
+                "index": index_stats,
+                "built_at": ix.now_iso(),
+            }
+            _atomic_write_text(stage_dir / "replica_meta.json", json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
+
+            gen_dir = gens_root / gen_name
             os.replace(stage_dir, gen_dir)
-            ix._fsync_dir(gen_dir.parent)
+            ix._fsync_dir(gens_root)
         except Exception:
             shutil.rmtree(stage_dir, ignore_errors=True)
             raise
 
-        # Publish vault and state cleanly into output_dir/vault and output_dir/state.
-        vault_out.mkdir(parents=True, exist_ok=True)
-        state_out.mkdir(parents=True, exist_ok=True)
-        keep_paths: set[str] = set()
-        for n in exported:
-            _atomic_write_text(vault_out / n["rel_vault"], n["content"])
-            keep_paths.add(n["rel_vault"])
-        pruned = _prune_stale_files(vault_out, keep_paths)
-        _atomic_write_text(
-            state_out / "retracted_ids.json",
-            json.dumps(retracted, ensure_ascii=False, indent=2) + "\n",
-        )
-        if build_index:
-            tmp_pub = state_out / f"index.{revision[:12]}.tmp"
-            shutil.copy2(gen_dir / "state" / "index.sqlite", tmp_pub)
-            with open(tmp_pub, "rb") as f:
-                os.fsync(f.fileno())
-            os.replace(tmp_pub, db_path)
-            ix._fsync_dir(state_out)
-        else:
-            if db_path.exists():
-                db_path.unlink()
-                ix._fsync_dir(state_out)
+        # Step 5: Publish atomically via a single current pointer swap.
+        # Stable top-level symlinks (vault, state, replica_meta.json) delegate through current
+        # so readers always see a 100% consistent snapshot of vault + tombstones + SQLite index + metadata.
+        _atomic_symlink(current_link, f"generations/{gen_name}")
+        for name, target in (("vault", "current/vault"), ("state", "current/state"), ("replica_meta.json", "current/replica_meta.json")):
+            link = output_dir / name
+            if not (link.is_symlink() and os.readlink(link) == target):
+                if link.exists() and not link.is_symlink():
+                    if link.is_dir():
+                        shutil.rmtree(link)
+                    else:
+                        link.unlink()
+                _atomic_symlink(link, target)
 
-        meta = {
-            "schema_version": 1,
-            "robot_id": manifest.robot_id,
-            "writer_role": manifest.writer_role,
-            "gatekeeper": manifest.gatekeeper,
-            "allowed_folders": list(manifest.allowed_folders),
-            "allowed_tags": list(manifest.allowed_tags),
-            "denied_tags": list(manifest.denied_tags),
-            "revision": revision,
-            "generation": str(gen_dir.relative_to(output_dir)),
-            "index_revision": revision if build_index else None,
-            "index_schema_version": ix.SCHEMA_VERSION if build_index else None,
-            "file_count": len(exported),
-            "pruned_files": pruned,
-            "redacted_links": redacted_links,
-            "redacted_secrets": redacted_secrets,
-            "retracted_suppressed": retracted_suppressed,
-            "tombstone_count": len(retracted["ids"]) + len(retracted["queries"]),
-            "index": index_stats,
-            "built_at": ix.now_iso(),
-        }
-        _atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
         return dict(meta, ok=True, unchanged=False, output_dir=str(output_dir))
 
 
@@ -645,6 +654,8 @@ def verify_replica_integrity(output_dir: Path, manifest: ScopeManifest) -> dict:
     db_path = state_out / "index.sqlite"
     expected_idx_rev = meta.get("index_revision")
     if expected_idx_rev is not None:
+        if expected_idx_rev != meta.get("revision"):
+            return {"ok": False, "error": "index_revision does not match replica revision"}
         if not db_path.is_file():
             return {"ok": False, "error": "expected index.sqlite missing"}
         try:
