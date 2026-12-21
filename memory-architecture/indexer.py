@@ -87,9 +87,13 @@ INDEX_INTERVAL_S = 15
 EMBED_BATCH = 16
 GRAPH_HOPS_DEFAULT = max(0, min(2, int(os.environ.get("REACHY_MEMORY_GRAPH_HOPS", "2"))))
 GRAPH_HOP_DECAY = max(0.05, min(0.95, float(os.environ.get("REACHY_MEMORY_HOP_DECAY", "0.60"))))
-GRAPH_WEIGHT = max(0.0, min(2.0, float(os.environ.get("REACHY_MEMORY_GRAPH_WEIGHT", "0.45"))))
+GRAPH_WEIGHT = max(0.0, min(2.0, float(os.environ.get("REACHY_MEMORY_GRAPH_WEIGHT", "0.20"))))
 GRAPH_MAX_SEEDS = 5
 GRAPH_MAX_FANOUT = 24
+try:
+    GRAPH_HUB_SKIP_DEGREE = max(8, min(10000, int(os.environ.get("REACHY_MEMORY_HUB_SKIP_DEGREE", "40"))))
+except (TypeError, ValueError):
+    GRAPH_HUB_SKIP_DEGREE = 40
 SCHEMA_VERSION = "2"
 BT = chr(96)
 
@@ -1109,6 +1113,34 @@ def _batch_graph_neighbors(c: sqlite3.Connection, paths: list[str], roots: tuple
         edge_cache[p] = list(nbs.items())
 
 
+def _batch_node_degrees(c: sqlite3.Connection, paths: list[str], roots: tuple, ph: str,
+                        deg_cache: dict[str, int]) -> None:
+    """Populate deg_cache with true total distinct link degree (out + in) within roots."""
+    missing = [p for p in dict.fromkeys(paths) if p not in deg_cache]
+    if not missing:
+        return
+    batch_size = max(1, 500 - len(roots))
+    totals: dict[str, int] = {p: 0 for p in missing}
+    for i in range(0, len(missing), batch_size):
+        chunk = missing[i:i + batch_size]
+        mph = ",".join("?" * len(chunk))
+        for row in c.execute(
+            "SELECT l.src_path, COUNT(DISTINCT l.dst_path) FROM links l JOIN files f ON f.path=l.dst_path "
+            "WHERE l.src_path IN (" + mph + ") AND l.dst_path IS NOT NULL AND l.dst_path != l.src_path "
+            "AND f.root IN (" + ph + ") GROUP BY l.src_path",
+            (*chunk, *roots),
+        ):
+            totals[row[0]] = totals.get(row[0], 0) + int(row[1])
+        for row in c.execute(
+            "SELECT l.dst_path, COUNT(DISTINCT l.src_path) FROM links l JOIN files f ON f.path=l.src_path "
+            "WHERE l.dst_path IN (" + mph + ") AND l.src_path != l.dst_path "
+            "AND f.root IN (" + ph + ") GROUP BY l.dst_path",
+            (*chunk, *roots),
+        ):
+            totals[row[0]] = totals.get(row[0], 0) + int(row[1])
+    deg_cache.update(totals)
+
+
 def search(
     query: str,
     scope: str = "all",
@@ -1202,17 +1234,40 @@ def search(
     if hops > 0 and seed_paths:
         direct_paths = set(path_score.keys())
         edge_cache: dict[str, list[tuple[str, float]]] = {}
-        # Pre-batch hop-1 neighbors for all seeds in one shot.
+        deg_cache: dict[str, int] = {}
+        # Pre-batch hop-1 neighbors and true degrees for all seeds in one shot.
         valid_seeds = [
             (sp, sc) for sp, sc in seed_paths
             if _allowed_chunks_for_path(c, sp, rq, rids, path_chunks_cache)
         ]
-        _batch_graph_neighbors(c, [sp for sp, _ in valid_seeds], roots, ph, edge_cache)
+        seed_only_paths = [sp for sp, _ in valid_seeds]
+        _batch_graph_neighbors(c, seed_only_paths, roots, ph, edge_cache)
+        _batch_node_degrees(c, seed_only_paths, roots, ph, deg_cache)
         if hops >= 2:
             hop1_all = list(dict.fromkeys(
                 nb for sp, _ in valid_seeds for nb, _ in edge_cache.get(sp, [])
             ))
-            _batch_graph_neighbors(c, hop1_all, roots, ph, edge_cache)
+            _batch_node_degrees(c, hop1_all, roots, ph, deg_cache)
+            # Do not bridge hop-2 through high-degree mega-hubs (e.g. topic indexes / lint logs).
+            hop1_expandable = [nb for nb in hop1_all if deg_cache.get(nb, 0) <= GRAPH_HUB_SKIP_DEGREE]
+            _batch_graph_neighbors(c, hop1_expandable, roots, ph, edge_cache)
+
+        top_direct_path = min(direct_paths, key=lambda p: (-path_score[p], p)) if direct_paths else None
+        top_direct = path_score[top_direct_path] if top_direct_path else 0.0
+        top_direct_low = ""
+        top_direct_is_strong = False
+        if top_direct_path:
+            tr = path_row[top_direct_path]
+            td_chunks = _allowed_chunks_for_path(c, top_direct_path, rq, rids, path_chunks_cache)
+            if td_chunks:
+                top_direct_low = " ".join(
+                    (x["title"] + " " + x["heading"] + " " + x["body"]).lower() for x in td_chunks
+                )
+            else:
+                top_direct_low = (tr["title"] + " " + tr["heading"] + " " + tr["body"]).lower()
+            matched_top = sum(1 for t in terms if t in top_direct_low) if terms else 0
+            is_hybrid_hit = top_direct > (1.0 / (RRF_K + 1)) * 1.15
+            top_direct_is_strong = is_hybrid_hit or (bool(terms) and matched_top == len(terms))
 
         # Degree-normalized max-path scoring (with bounded multi-seed reinforcement) prevents
         # high-degree hubs from drowning out specific leaf answers.
@@ -1221,6 +1276,7 @@ def search(
         graph_row_map: dict[str, sqlite3.Row] = {}
         graph_hop_map: dict[str, int] = {}
         graph_via_map: dict[str, list[str]] = {}
+        graph_novel_vs_top: dict[str, bool] = {}
 
         for seed_path, seed_sc in valid_seeds:
             visited: set[str] = {seed_path}
@@ -1229,11 +1285,14 @@ def search(
                 cur_path, depth = frontier.pop(0)
                 if depth >= hops:
                     continue
+                cur_deg = deg_cache.get(cur_path, 0)
+                if depth >= 1 and cur_deg > GRAPH_HUB_SKIP_DEGREE:
+                    continue
                 nbs = edge_cache.get(cur_path, [])
                 if not nbs:
                     continue
                 next_depth = depth + 1
-                deg_norm = 1.0 / math.sqrt(max(1, len(nbs)))
+                deg_norm = 1.0 / math.sqrt(max(1, cur_deg or len(nbs)))
                 base_contrib = seed_sc * gweight * (decay ** next_depth) * deg_norm
                 for nb, dir_w in nbs:
                     if nb in visited:
@@ -1253,6 +1312,8 @@ def search(
                         novel_terms = sum(1 for t in terms if t in low_nb and t not in low_cur)
                         if matched_terms or novel_terms:
                             lex_bonus = base_contrib * (0.40 * (matched_terms / len(terms)) + 1.20 * (novel_terms / len(terms)))
+                        if top_direct_low and any(t in low_nb and t not in top_direct_low for t in terms):
+                            graph_novel_vs_top[nb] = True
                     contrib = (base_contrib + lex_bonus) * dir_w
                     graph_hits[nb] = graph_hits.get(nb, 0) + 1
                     if contrib > graph_best.get(nb, 0.0):
@@ -1266,31 +1327,44 @@ def search(
                     if next_depth < hops:
                         frontier.append((nb, next_depth))
 
+        # Fetch true total degrees for all discovered candidates (including hop-2 nodes)
+        # so high-degree hubs are damped accurately at every hop.
+        _batch_node_degrees(c, list(graph_best.keys()), roots, ph, deg_cache)
+
         # Rank graph-discovered candidates by their hop-decayed, degree-normalized propagation score
-        # and fuse via Reciprocal Rank Fusion (same scale as FTS5 + vector RRF).
+        # and fuse via Reciprocal Rank Fusion on the same RRF_K scale as FTS5 + vector RRF.
         scored_graph: list[tuple[float, str]] = []
         for nb, best_sc in graph_best.items():
             reinforce = 1.0 + 0.10 * min(2, graph_hits.get(nb, 1) - 1)
-            # Prefer leaf/specific targets over generic high-degree hubs when breaking ties.
-            nb_deg = len(edge_cache.get(nb, []))
+            nb_deg = deg_cache.get(nb, 1)
             hub_damp = 1.0 / math.sqrt(max(1, nb_deg)) if nb_deg > 1 else 1.0
             scored_graph.append((best_sc * reinforce * hub_damp, nb))
         scored_graph.sort(key=lambda item: (-item[0], graph_hop_map.get(item[1], 2), item[1]))
 
-        top_direct = max((path_score[p] for p in direct_paths), default=0.0)
         for grank, (_, nb) in enumerate(scored_graph):
             g_rrf = gweight * (1.0 / (15 + grank + 1))
             if nb in direct_paths:
-                path_score[nb] += g_rrf
+                boosted = path_score[nb] + g_rrf
+                # Protect a strong direct #1 hit from being displaced by a linked neighbor
+                # unless the neighbor contributes query terms that #1 lacks.
+                if (
+                    top_direct_path
+                    and top_direct_is_strong
+                    and nb != top_direct_path
+                    and path_score[nb] < top_direct
+                    and not graph_novel_vs_top.get(nb, False)
+                ):
+                    boosted = max(path_score[nb], min(boosted, top_direct * 0.99))
+                path_score[nb] = boosted
                 for vp in graph_via_map.get(nb, []):
                     if vp not in path_via[nb] and len(path_via[nb]) < 3:
                         path_via[nb].append(vp)
             else:
-                # Pure graph-expanded discovery: scale into the RRF band, explicitly capped
-                # below the strongest direct seed so a graph-only hit never displaces rank #1.
+                # Pure graph-expanded discovery: conservative RRF band strictly below strong
+                # direct hits, surfacing in slots 2-K or when direct hits are sparse/weak.
                 hop_penalty = 1 if graph_hop_map.get(nb, 1) == 1 else 2
-                raw_g = (1.0 + 0.5 * gweight) * (1.0 / (RRF_K + grank + hop_penalty))
-                path_score[nb] = min(raw_g, top_direct * 0.98) if top_direct > 0.0 else raw_g
+                raw_g = (0.95 + 0.25 * gweight) * (1.0 / (RRF_K + grank + hop_penalty))
+                path_score[nb] = min(raw_g, top_direct * 0.97) if top_direct > 0.0 else raw_g
                 path_row[nb] = graph_row_map[nb]
                 path_hop[nb] = graph_hop_map[nb]
                 path_via[nb] = graph_via_map.get(nb, [])
