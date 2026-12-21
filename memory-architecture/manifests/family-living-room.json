@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "robot_id": "family-living-room",
+  "description": "Shared living-room robot with read-only access to family-safe notes and shared household schedules.",
+  "writer_role": "read_only_consumer",
+  "gatekeeper": "the-keeper",
+  "allowed_folders": [
+    "Family",
+    "Shared"
+  ],
+  "allowed_tags": [
+    "family",
+    "shared",
+    "household"
+  ],
+  "denied_tags": [
+    "private",
+    "finance",
+    "credentials",
+    "medical",
+    "work"
+  ],
+  "include_wake_brief": true,
+  "max_file_bytes": 2000000,
+  "graph_hops": 1,
+  "intake_endpoint": "/capture"
+}

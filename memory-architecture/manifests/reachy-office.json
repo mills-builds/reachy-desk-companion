@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "robot_id": "reachy-office",
+  "description": "Office desk companion with read-only access to Reachy memory and engineering Wiki.",
+  "writer_role": "read_only_consumer",
+  "gatekeeper": "the-keeper",
+  "allowed_folders": [
+    "Reachy",
+    "Wiki"
+  ],
+  "allowed_tags": [],
+  "denied_tags": [
+    "private",
+    "finance",
+    "credentials",
+    "medical"
+  ],
+  "include_wake_brief": true,
+  "max_file_bytes": 2000000,
+  "graph_hops": 2,
+  "intake_endpoint": "/capture"
+}

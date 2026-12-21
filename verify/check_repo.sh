@@ -35,6 +35,9 @@ PY
 echo "==> Running memory-architecture end-to-end tests (unittest, offline)"
 (cd "$REPO" && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest verify/test_memory_architecture.py)
 
+echo "==> Running graph retrieval, scoped sync & on-robot hosting tests (unittest, offline)"
+(cd "$REPO" && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest verify/test_graph_and_sync.py)
+
 echo "==> Running eink-companion & timer contract tests (unittest, offline)"
 (cd "$REPO" && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest verify/test_eink_companion.py)
 

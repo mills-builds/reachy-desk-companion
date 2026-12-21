@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "robot_id": "microduck-workshop",
+  "description": "Workshop walking robot with read-only access to Microduck build logs and workshop/hardware Wiki.",
+  "writer_role": "read_only_consumer",
+  "gatekeeper": "the-keeper",
+  "allowed_folders": [
+    "Microduck",
+    "Workshop",
+    "Wiki/Hardware"
+  ],
+  "allowed_tags": [],
+  "denied_tags": [
+    "private",
+    "finance",
+    "credentials",
+    "medical",
+    "office-only"
+  ],
+  "include_wake_brief": true,
+  "max_file_bytes": 2000000,
+  "graph_hops": 2,
+  "intake_endpoint": "/capture"
+}

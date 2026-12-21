@@ -81,7 +81,10 @@ def queue_offline(kind: str, payload: dict) -> str:
     qid = dt.datetime.now().strftime("%Y%m%d%H%M%S%f") + "_" + kind + "_" + uuid.uuid4().hex[:6]
     rec = {"kind": kind, "queued_at": now_iso(), "payload": payload}
     tmp = PENDING_SYNC_DIR / (qid + ".tmp")
-    tmp.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False))
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, PENDING_SYNC_DIR / (qid + ".json"))
     return qid
 
@@ -188,6 +191,8 @@ class TranscriptSink:
                         f.write(json.dumps({"type": "session", "session_id": self.session_id,
                                             "started_at": self.started_at}) + "\n")
                     f.write(line)
+                    f.flush()
+                    os.fsync(f.fileno())
                 self.turns += 1
         except OSError:
             pass
@@ -218,18 +223,53 @@ def sink() -> TranscriptSink:
         return _sink
 
 
-def recover_unfinished_sessions() -> None:
-    """A previous run that crashed left <id>.jsonl behind; mark it done so it uploads."""
+def recover_unfinished_sessions() -> int:
+    """Atomically recover unfinished <id>.jsonl files left by a crash, dropping any truncated trailing line."""
+    recovered = 0
     try:
         _ensure_dirs()
-        for p in SESSIONS_DIR.glob("*.jsonl"):
+        for p in sorted(SESSIONS_DIR.glob("*.jsonl")):
             if p.name.endswith(".done.jsonl"):
                 continue
             if _sink is not None and p == _sink.path:
                 continue
-            os.replace(p, p.with_name(p.stem + ".done.jsonl"))
+            valid_lines: list[str] = []
+            turn_count = 0
+            try:
+                raw_lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            for raw in raw_lines:
+                s = raw.strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                except json.JSONDecodeError:
+                    continue  # drop truncated/corrupt partial line from power loss
+                if not isinstance(obj, dict):
+                    continue
+                valid_lines.append(json.dumps(obj, ensure_ascii=False))
+                if obj.get("type") != "session":
+                    turn_count += 1
+            if turn_count == 0:
+                p.unlink(missing_ok=True)
+                continue
+            done_path = p.with_name(p.stem + ".done.jsonl")
+            tmp_path = p.with_name(p.stem + "." + uuid.uuid4().hex[:8] + ".tmp")
+            try:
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    f.write("\n".join(valid_lines) + "\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, done_path)
+                p.unlink(missing_ok=True)
+                recovered += 1
+            except OSError:
+                tmp_path.unlink(missing_ok=True)
     except OSError:
         pass
+    return recovered
 
 
 # ------------------------------------------------------------------ wake brief

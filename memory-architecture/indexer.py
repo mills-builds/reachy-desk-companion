@@ -85,6 +85,11 @@ CHUNK_TARGET = 900
 RRF_K = 60
 INDEX_INTERVAL_S = 15
 EMBED_BATCH = 16
+GRAPH_HOPS_DEFAULT = max(0, min(2, int(os.environ.get("REACHY_MEMORY_GRAPH_HOPS", "2"))))
+GRAPH_HOP_DECAY = max(0.05, min(0.95, float(os.environ.get("REACHY_MEMORY_HOP_DECAY", "0.60"))))
+GRAPH_WEIGHT = max(0.0, min(2.0, float(os.environ.get("REACHY_MEMORY_GRAPH_WEIGHT", "0.45"))))
+GRAPH_MAX_SEEDS = 5
+GRAPH_MAX_FANOUT = 24
 BT = chr(96)
 
 _lock = threading.RLock()
@@ -222,7 +227,44 @@ _FM = re.compile(r"\A---\s*\n(.*?)\n---\s*\n", re.S)
 _HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$", re.M)
 _MD_LINK = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
 _WIKI_LINK = re.compile(r"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]")
+_WIKI_LINK_ANY = re.compile(r"(!?)\[\[([^\]|]+)(?:\|([^\]]+))?\]\]")
+_FENCED_CODE = re.compile(BT * 3 + r".*?" + BT * 3, re.S)
+_ASSET_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".pdf", ".mp3", ".wav", ".mp4", ".stl", ".step", ".zip")
 _MARKS = re.compile("[" + BT + "*_>#|]+")
+
+
+def normalize_link_target(raw: str) -> str:
+    """Normalize a [[wikilink]] target (strip heading/block anchors, .md suffix, leading/trailing slashes)."""
+    t = (raw or "").strip()
+    t = t.split("#", 1)[0].split("^", 1)[0].strip()
+    t = t.replace("\\", "/").strip("/")
+    if not t or ".." in t.split("/"):
+        return ""
+    low = t.lower()
+    if low.endswith(".md"):
+        t = t[:-3].strip("/")
+        low = t.lower()
+    if any(low.endswith(ext) for ext in _ASSET_EXTS):
+        return ""
+    return re.sub(r"\s+", " ", t)
+
+
+def extract_wikilinks(body: str) -> list[str]:
+    """Extract deduplicated normalized [[wikilink]] targets from markdown body (excluding code/strikethrough/comments)."""
+    cleaned = _FENCED_CODE.sub(" ", body or "")
+    cleaned = re.sub(r"~~.*?~~", " ", cleaned, flags=re.S)
+    cleaned = re.sub(r"<!--.*?-->", " ", cleaned, flags=re.S)
+    seen: set[str] = set()
+    out: list[str] = []
+    for m in _WIKI_LINK_ANY.finditer(cleaned):
+        target = normalize_link_target(m.group(2))
+        if not target:
+            continue
+        key = target.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(target)
+    return out
 
 
 def parse_markdown(text: str, fallback_title: str):
@@ -309,6 +351,13 @@ CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
 CREATE TABLE IF NOT EXISTS embeddings (
   hash TEXT PRIMARY KEY, model TEXT NOT NULL, dim INTEGER NOT NULL, vec BLOB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS links (
+  src_path TEXT NOT NULL, dst_target TEXT NOT NULL, dst_path TEXT, kind TEXT NOT NULL DEFAULT 'wikilink',
+  PRIMARY KEY (src_path, dst_target)
+);
+CREATE INDEX IF NOT EXISTS links_src ON links(src_path);
+CREATE INDEX IF NOT EXISTS links_dst_path ON links(dst_path);
+CREATE INDEX IF NOT EXISTS links_dst_target ON links(dst_target);
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 """
 
@@ -319,6 +368,7 @@ _stats_snapshot: dict = {
     "files": {},
     "chunks": 0,
     "embeddings": 0,
+    "links": 0,
     "fts5": True,
     "last_index": None,
     "pending_captures_active": 0,
@@ -329,21 +379,59 @@ _stats_snapshot: dict = {
 }
 
 
+def _quarantine_corrupt_db() -> None:
+    """Move a corrupted derived SQLite index aside so it can be rebuilt cleanly from the vault."""
+    stamp = dt.datetime.now().strftime("%Y%m%d%H%M%S")
+    for suffix in ("", "-wal", "-shm"):
+        candidate = Path(str(DB_PATH) + suffix)
+        if candidate.exists():
+            try:
+                os.replace(candidate, Path(str(candidate) + ".corrupt." + stamp))
+            except OSError:
+                try:
+                    candidate.unlink()
+                except OSError:
+                    pass
+
+
+def _open_connection() -> sqlite3.Connection:
+    conn = sqlite3.connect(str(DB_PATH), timeout=10, check_same_thread=True)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA temp_store=MEMORY")
+    conn.execute("PRAGMA wal_autocheckpoint=200")
+    return conn
+
+
 def db() -> sqlite3.Connection:
     global _schema_ready
     conn = getattr(_tls, "conn", None)
     if conn is None:
         ensure_state_dirs()
-        conn = sqlite3.connect(str(DB_PATH), timeout=10, check_same_thread=True)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=5000")
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        if not _schema_ready:
+        try:
+            conn = _open_connection()
+            if not _schema_ready:
+                with _schema_lock:
+                    if not _schema_ready:
+                        chk = conn.execute("PRAGMA quick_check").fetchone()
+                        if not chk or chk[0] != "ok":
+                            raise sqlite3.DatabaseError("quick_check failed")
+                        conn.executescript(SCHEMA)
+                        _schema_ready = True
+        except sqlite3.DatabaseError:
+            try:
+                if conn is not None:
+                    conn.close()
+            except sqlite3.Error:
+                pass
             with _schema_lock:
-                if not _schema_ready:
-                    conn.executescript(SCHEMA)
-                    _schema_ready = True
+                _quarantine_corrupt_db()
+                _schema_ready = False
+                conn = _open_connection()
+                conn.executescript(SCHEMA)
+                _schema_ready = True
         _tls.conn = conn
     return conn
 
@@ -365,6 +453,8 @@ def _delete_path(c: sqlite3.Connection, path: str) -> None:
     for i in ids:
         c.execute("DELETE FROM chunks_fts WHERE rowid=?", (i,))
     c.execute("DELETE FROM chunks WHERE path=?", (path,))
+    c.execute("DELETE FROM links WHERE src_path=?", (path,))
+    c.execute("UPDATE links SET dst_path=NULL WHERE dst_path=?", (path,))
     c.execute("DELETE FROM files WHERE path=?", (path,))
 
 
@@ -391,9 +481,66 @@ def index_file(c, root_key: str, rel: str, text: str, mtime: float, force=False)
     tagstr = " ".join(tags)
     for heading, txt in (chunk_body(body) or [("", "")]):
         _insert_chunk(c, path, root_key, title, heading, tagstr, txt, mtime)
+    for target in extract_wikilinks(body):
+        c.execute("INSERT OR IGNORE INTO links(src_path, dst_target, dst_path, kind) VALUES (?,?,NULL,'wikilink')",
+                  (path, target))
     c.execute("INSERT INTO files(path, root, mtime, hash, title, indexed_at) VALUES (?,?,?,?,?,?)",
               (path, root_key, mtime, h, title, now_iso()))
     return True
+
+
+def resolve_links(c: sqlite3.Connection) -> int:
+    """Resolve normalized [[wikilink]] targets to allowlisted files in the index (never outside files table)."""
+    rows = c.execute("SELECT path, root, title FROM files").fetchall()
+    by_full: dict[str, list[tuple[str, str]]] = {}
+    by_stem: dict[str, list[tuple[str, str]]] = {}
+    by_title: dict[str, list[tuple[str, str]]] = {}
+    for r in rows:
+        path = r["path"]
+        root = r["root"]
+        title = r["title"]
+        rel = path.split(":", 1)[1] if ":" in path else path
+        rel_no_ext = rel[:-3] if rel.lower().endswith(".md") else rel
+        full_no_ext = (root + ":" + rel_no_ext).lower()
+        by_full.setdefault(full_no_ext, []).append((root, path))
+        by_full.setdefault(rel_no_ext.lower(), []).append((root, path))
+        stem = Path(rel_no_ext).name
+        by_stem.setdefault(stem.lower(), []).append((root, path))
+        nstem = norm(stem)
+        if nstem:
+            by_stem.setdefault(nstem, []).append((root, path))
+        ntitle = norm(title)
+        if ntitle:
+            by_title.setdefault(ntitle, []).append((root, path))
+
+    def _pick(cands: list[tuple[str, str]] | None, src_root: str, src_path: str) -> str | None:
+        if not cands:
+            return None
+        valid = [(rt, pt) for rt, pt in cands if pt != src_path]
+        if not valid:
+            return None
+        valid.sort(key=lambda item: (0 if item[0] == src_root else 1, len(item[1]), item[1]))
+        return valid[0][1]
+
+    link_rows = c.execute("SELECT src_path, dst_target, dst_path FROM links").fetchall()
+    resolved = 0
+    for lr in link_rows:
+        src_path = lr["src_path"]
+        src_root = src_path.split(":", 1)[0] if ":" in src_path else ""
+        t_low = lr["dst_target"].lower()
+        t_norm = norm(lr["dst_target"])
+        dst = (
+            _pick(by_full.get(t_low), src_root, src_path)
+            or _pick(by_stem.get(t_low), src_root, src_path)
+            or _pick(by_stem.get(t_norm), src_root, src_path)
+            or _pick(by_title.get(t_norm), src_root, src_path)
+        )
+        if dst != lr["dst_path"]:
+            c.execute("UPDATE links SET dst_path=? WHERE src_path=? AND dst_target=?",
+                      (dst, src_path, lr["dst_target"]))
+        if dst is not None:
+            resolved += 1
+    return resolved
 
 
 def iter_markdown_meta(root_key: str):
@@ -465,6 +612,10 @@ def reindex(force: bool = False) -> dict:
                 did_write = True
     with _lock:
         with c:
+            if did_write or force:
+                st["links"] = resolve_links(c)
+            else:
+                st["links"] = c.execute("SELECT COUNT(*) FROM links WHERE dst_path IS NOT NULL").fetchone()[0]
             if sync_captures(c):
                 did_write = True
     if did_write:
@@ -527,6 +678,8 @@ def write_retracted(d: dict) -> None:
     tmp = RETRACTED_PATH.with_suffix(".tmp")
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(d, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, RETRACTED_PATH)
 
 
@@ -745,10 +898,20 @@ def _norm_scope(scope) -> str:
     return "all"
 
 
-try:
-    import numpy as _np  # optional: vectorized cosine; pure-Python fallback otherwise
-except Exception:  # noqa: BLE001
-    _np = None
+_np = None
+_np_checked = False
+
+
+def _get_numpy():
+    global _np, _np_checked
+    if not _np_checked:
+        _np_checked = True
+        try:
+            import numpy as np_mod  # optional: vectorized cosine; pure-Python fallback otherwise
+            _np = np_mod
+        except Exception:  # noqa: BLE001
+            _np = None
+    return _np
 
 
 def _vector_cache():
@@ -764,9 +927,10 @@ def _vector_cache():
         (EMBED_MODEL,)).fetchall()
     ids = [r["id"] for r in rows]
     roots = [r["root"] for r in rows]
-    if _np is not None and rows:
+    np_mod = _get_numpy() if rows else None
+    if np_mod is not None and rows:
         dim = len(rows[0]["vec"]) // 4
-        mat = _np.frombuffer(b"".join(r["vec"] for r in rows), dtype=_np.float32).reshape(len(rows), dim)
+        mat = np_mod.frombuffer(b"".join(r["vec"] for r in rows), dtype=np_mod.float32).reshape(len(rows), dim)
         out = (ids, roots, mat)
     else:
         out = (ids, roots, [array.array("f", r["vec"]) for r in rows])
@@ -777,8 +941,9 @@ def _vector_cache():
 
 def _vector_scores(qv):
     ids, roots, mat = _vector_cache()
-    if _np is not None and not isinstance(mat, list):
-        q = _np.frombuffer(qv.tobytes(), dtype=_np.float32)
+    np_mod = _get_numpy() if not isinstance(mat, list) else None
+    if np_mod is not None and not isinstance(mat, list):
+        q = np_mod.frombuffer(qv.tobytes(), dtype=np_mod.float32)
         if mat.shape[1] != len(q):
             return []
         sims = mat @ q
@@ -814,7 +979,87 @@ def snippet_for(body: str, terms: list[str], limit: int = 220) -> str:
     return ("..." if start else "") + s + ("..." if start + limit < len(text) else "")
 
 
-def search(query: str, scope: str = "all", limit: int = 3, use_vectors: bool = True) -> dict:
+def _chunk_suppressed(row, rq: list, rids: list[str]) -> bool:
+    blob = norm(row["title"] + " " + row["heading"] + " " + row["body"])
+    if is_retracted_text(blob, rq):
+        return True
+    if any(i in row["body"] for i in rids):
+        return True
+    return False
+
+
+def _allowed_chunks_for_path(c: sqlite3.Connection, path: str, rq: list, rids: list[str],
+                             cache: dict[str, list]) -> list:
+    """Return non-retracted chunks for a path; returns [] if the path title or all chunks are retracted."""
+    if path in cache:
+        return cache[path]
+    rows = c.execute("SELECT * FROM chunks WHERE path=? ORDER BY id", (path,)).fetchall()
+    if not rows:
+        cache[path] = []
+        return []
+    # If the note title itself is retracted, suppress the entire note so it cannot return or bridge.
+    if rq and is_retracted_text(norm(rows[0]["title"]), rq):
+        cache[path] = []
+        return []
+    allowed = [r for r in rows if not _chunk_suppressed(r, rq, rids)]
+    cache[path] = allowed
+    return allowed
+
+
+def _best_chunk_for_path(rows: list, terms: list[str]):
+    """Pick the most relevant non-retracted chunk from a graph-expanded note."""
+    if len(rows) == 1 or not terms:
+        return rows[0]
+    best = rows[0]
+    best_hits = -1
+    for r in rows:
+        low = (r["title"] + " " + r["heading"] + " " + r["body"]).lower()
+        hits = sum(1 for t in terms if t in low)
+        if hits > best_hits:
+            best_hits = hits
+            best = r
+    return best
+
+
+def _batch_graph_neighbors(c: sqlite3.Connection, paths: list[str], roots: tuple, ph: str,
+                           edge_cache: dict[str, list[tuple[str, float]]]) -> None:
+    """Populate edge_cache with (neighbor_path, dir_weight) in 2 batched SQL queries (forward=1.0, backlink=0.75)."""
+    missing = [p for p in paths if p not in edge_cache]
+    if not missing:
+        return
+    mph = ",".join("?" * len(missing))
+    adj: dict[str, dict[str, float]] = {p: {} for p in missing}
+    for row in c.execute(
+        "SELECT l.src_path, l.dst_path FROM links l JOIN files f ON f.path=l.dst_path "
+        "WHERE l.src_path IN (" + mph + ") AND l.dst_path IS NOT NULL AND f.root IN (" + ph + ") "
+        "ORDER BY l.src_path, l.dst_path",
+        (*missing, *roots),
+    ):
+        s, d = row[0], row[1]
+        if s != d and d not in adj[s] and len(adj[s]) < GRAPH_MAX_FANOUT:
+            adj[s][d] = 1.0
+    for row in c.execute(
+        "SELECT l.dst_path, l.src_path FROM links l JOIN files f ON f.path=l.src_path "
+        "WHERE l.dst_path IN (" + mph + ") AND f.root IN (" + ph + ") "
+        "ORDER BY l.dst_path, l.src_path",
+        (*missing, *roots),
+    ):
+        d, s = row[0], row[1]
+        if d != s and s not in adj[d] and len(adj[d]) < GRAPH_MAX_FANOUT:
+            adj[d][s] = 0.75
+    for p, nbs in adj.items():
+        edge_cache[p] = list(nbs.items())
+
+
+def search(
+    query: str,
+    scope: str = "all",
+    limit: int = 3,
+    use_vectors: bool = True,
+    graph_hops: int | None = None,
+    hop_decay: float | None = None,
+    graph_weight: float | None = None,
+) -> dict:
     t0 = time.perf_counter()
     scope = _norm_scope(scope)
     try:
@@ -822,6 +1067,14 @@ def search(query: str, scope: str = "all", limit: int = 3, use_vectors: bool = T
     except (TypeError, ValueError):
         limit = 3
     limit = max(1, min(limit, 5))
+    try:
+        hops = GRAPH_HOPS_DEFAULT if graph_hops is None else int(graph_hops)
+    except (TypeError, ValueError):
+        hops = GRAPH_HOPS_DEFAULT
+    hops = max(0, min(hops, 2))
+    decay = GRAPH_HOP_DECAY if hop_decay is None else max(0.05, min(0.95, float(hop_decay)))
+    gweight = GRAPH_WEIGHT if graph_weight is None else max(0.0, min(2.0, float(graph_weight)))
+
     roots = _scope_roots(scope)
     terms = query_terms(query)
     c = db()
@@ -849,7 +1102,7 @@ def search(query: str, scope: str = "all", limit: int = 3, use_vectors: bool = T
             vec_rank = [cid for s, cid in scored[:40] if s >= 0.45]
             mode = "hybrid"
 
-    fused: dict = {}
+    fused: dict[int, float] = {}
     for rank, cid in enumerate(fts_rank):
         fused[cid] = fused.get(cid, 0.0) + 1.0 / (RRF_K + rank + 1)
     for rank, cid in enumerate(vec_rank):
@@ -859,19 +1112,138 @@ def search(query: str, scope: str = "all", limit: int = 3, use_vectors: bool = T
     retracted = read_retracted()
     rq = retracted_matchers(retracted)
     rids = [i for i in retracted.get("ids", []) if isinstance(i, str) and i]
-    results = []
-    total = 0
-    seen_paths = set()
+
+    # Build direct path candidates (strictly suppressing retracted chunks/notes before any graph expansion).
+    path_score: dict[str, float] = {}
+    path_row: dict[str, sqlite3.Row] = {}
+    path_hop: dict[str, int] = {}
+    path_via: dict[str, list[str]] = {}
+    seed_paths: list[tuple[str, float]] = []
+    path_chunks_cache: dict[str, list] = {}
+
     for cid in order:
         r = c.execute("SELECT * FROM chunks WHERE id=?", (cid,)).fetchone()
         if r is None:
             continue
-        blob = norm(r["title"] + " " + r["heading"] + " " + r["body"])
-        if is_retracted_text(blob, rq) or any(i in r["body"] for i in rids):
+        if _chunk_suppressed(r, rq, rids):
             continue
-        if r["path"] in seen_paths:
+        p = r["path"]
+        if p in path_score:
             continue
-        seen_paths.add(r["path"])
+        sc = fused[cid]
+        path_score[p] = sc
+        path_row[p] = r
+        path_hop[p] = 0
+        path_via[p] = []
+        if r["kind"] == "file" and len(seed_paths) < GRAPH_MAX_SEEDS:
+            seed_paths.append((p, sc))
+
+    # Optional 1-2 hop bidirectional wikilink/backlink traversal with cycle prevention & tombstone checks.
+    t_graph_start = time.perf_counter()
+    expanded_paths: set[str] = set()
+    if hops > 0 and seed_paths:
+        direct_paths = set(path_score.keys())
+        edge_cache: dict[str, list[tuple[str, float]]] = {}
+        # Pre-batch hop-1 neighbors for all seeds in one shot.
+        valid_seeds = [
+            (sp, sc) for sp, sc in seed_paths
+            if _allowed_chunks_for_path(c, sp, rq, rids, path_chunks_cache)
+        ]
+        _batch_graph_neighbors(c, [sp for sp, _ in valid_seeds], roots, ph, edge_cache)
+        if hops >= 2:
+            hop1_all = list(dict.fromkeys(
+                nb for sp, _ in valid_seeds for nb, _ in edge_cache.get(sp, [])
+            ))
+            _batch_graph_neighbors(c, hop1_all, roots, ph, edge_cache)
+
+        # Degree-normalized max-path scoring (with bounded multi-seed reinforcement) prevents
+        # high-degree hubs from drowning out specific leaf answers.
+        graph_best: dict[str, float] = {}
+        graph_hits: dict[str, int] = {}
+        graph_row_map: dict[str, sqlite3.Row] = {}
+        graph_hop_map: dict[str, int] = {}
+        graph_via_map: dict[str, list[str]] = {}
+
+        for seed_path, seed_sc in valid_seeds:
+            visited: set[str] = {seed_path}
+            frontier: list[tuple[str, int]] = [(seed_path, 0)]
+            while frontier:
+                cur_path, depth = frontier.pop(0)
+                if depth >= hops:
+                    continue
+                nbs = edge_cache.get(cur_path, [])
+                if not nbs:
+                    continue
+                next_depth = depth + 1
+                deg_norm = 1.0 / math.sqrt(max(1, len(nbs)))
+                base_contrib = seed_sc * gweight * (decay ** next_depth) * deg_norm
+                for nb, dir_w in nbs:
+                    if nb in visited:
+                        continue
+                    visited.add(nb)
+                    nb_chunks = _allowed_chunks_for_path(c, nb, rq, rids, path_chunks_cache)
+                    if not nb_chunks:
+                        # Tombstoned/retracted note: never return and never bridge through it.
+                        continue
+                    best_nb = _best_chunk_for_path(nb_chunks, terms)
+                    lex_bonus = 0.0
+                    if terms:
+                        cur_chunks = _allowed_chunks_for_path(c, cur_path, rq, rids, path_chunks_cache)
+                        low_cur = " ".join((x["title"] + " " + x["body"]).lower() for x in cur_chunks) if cur_chunks else ""
+                        low_nb = (best_nb["title"] + " " + best_nb["heading"] + " " + best_nb["body"]).lower()
+                        matched_terms = sum(1 for t in terms if t in low_nb)
+                        novel_terms = sum(1 for t in terms if t in low_nb and t not in low_cur)
+                        if matched_terms or novel_terms:
+                            lex_bonus = base_contrib * (0.40 * (matched_terms / len(terms)) + 1.20 * (novel_terms / len(terms)))
+                    contrib = (base_contrib + lex_bonus) * dir_w
+                    graph_hits[nb] = graph_hits.get(nb, 0) + 1
+                    if contrib > graph_best.get(nb, 0.0):
+                        graph_best[nb] = contrib
+                        graph_row_map[nb] = best_nb
+                    if nb not in graph_hop_map or next_depth < graph_hop_map[nb]:
+                        graph_hop_map[nb] = next_depth
+                    vias = graph_via_map.setdefault(nb, [])
+                    if cur_path not in vias and len(vias) < 3:
+                        vias.append(cur_path)
+                    if next_depth < hops:
+                        frontier.append((nb, next_depth))
+
+        # Rank graph-discovered candidates by their hop-decayed, degree-normalized propagation score
+        # and fuse via Reciprocal Rank Fusion (same scale as FTS5 + vector RRF).
+        scored_graph: list[tuple[float, str]] = []
+        for nb, best_sc in graph_best.items():
+            reinforce = 1.0 + 0.10 * min(2, graph_hits.get(nb, 1) - 1)
+            # Prefer leaf/specific targets over generic high-degree hubs when breaking ties.
+            nb_deg = len(edge_cache.get(nb, []))
+            hub_damp = 1.0 / math.sqrt(max(1, nb_deg)) if nb_deg > 1 else 1.0
+            scored_graph.append((best_sc * reinforce * hub_damp, nb))
+        scored_graph.sort(key=lambda item: (-item[0], graph_hop_map.get(item[1], 2), item[1]))
+
+        for grank, (_, nb) in enumerate(scored_graph):
+            g_rrf = gweight * (1.0 / (15 + grank + 1))
+            if nb in direct_paths:
+                path_score[nb] += g_rrf
+                for vp in graph_via_map.get(nb, []):
+                    if vp not in path_via[nb] and len(path_via[nb]) < 3:
+                        path_via[nb].append(vp)
+            else:
+                # Pure graph-expanded discovery: scale into the RRF band so 1-2 hop answers
+                # beat unconnected distractors while never displacing the top direct seed.
+                hop_penalty = 1 if graph_hop_map.get(nb, 1) == 1 else 2
+                path_score[nb] = (1.0 + 0.5 * gweight) * (1.0 / (RRF_K + grank + hop_penalty))
+                path_row[nb] = graph_row_map[nb]
+                path_hop[nb] = graph_hop_map[nb]
+                path_via[nb] = graph_via_map.get(nb, [])
+                expanded_paths.add(nb)
+    t_graph = (time.perf_counter() - t_graph_start) * 1000
+
+    ranked_paths = sorted(path_score, key=lambda p: (-path_score[p], path_hop.get(p, 0), p))
+    results = []
+    total = 0
+    for p in ranked_paths:
+        r = path_row[p]
+        if _chunk_suppressed(r, rq, rids):
+            continue
         snip = snippet_for(r["body"], terms) or snippet_for(r["heading"] or r["title"], terms)
         if not snip:
             continue
@@ -886,13 +1258,18 @@ def search(query: str, scope: str = "all", limit: int = 3, use_vectors: bool = T
             "source": r["path"],
             "updated": dt.datetime.fromtimestamp(r["mtime"]).astimezone().date().isoformat(),
             "snippet": snip,
+            "hop": path_hop.get(p, 0),
+            "via": path_via.get(p, []),
         })
         if len(results) >= limit:
             break
     return {"ok": True, "query": query, "scope": scope, "mode": mode,
             "vector_status": "ok" if mode == "hybrid" else reason,
+            "graph_hops": hops,
+            "graph_expanded": len(expanded_paths),
             "results": results, "count": len(results),
             "fts_ms": round(t_fts, 1),
+            "graph_ms": round(t_graph, 2),
             "latency_ms": round((time.perf_counter() - t0) * 1000, 1)}
 
 
@@ -971,6 +1348,7 @@ def refresh_snapshot() -> dict:
             "files": st["files"],
             "chunks": st["chunks"],
             "embeddings": st["embeddings"],
+            "links": st["links"],
             "fts5": st["fts5"],
             "last_index": st["last_index"],
             "pending_captures_active": len(active_captures()),
@@ -1014,13 +1392,14 @@ def stats() -> dict:
     files = {r["root"]: r["n"] for r in c.execute("SELECT root, COUNT(*) n FROM files GROUP BY root")}
     chunks = c.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
     emb = c.execute("SELECT COUNT(*) FROM embeddings WHERE model=?", (EMBED_MODEL,)).fetchone()[0]
+    links_n = c.execute("SELECT COUNT(*) FROM links WHERE dst_path IS NOT NULL").fetchone()[0]
     last = c.execute("SELECT v FROM meta WHERE k='last_index'").fetchone()
     try:
         c.execute("SELECT COUNT(*) FROM chunks_fts").fetchone()
         fts = True
     except sqlite3.Error:
         fts = False
-    return {"files": files, "chunks": chunks, "embeddings": emb, "fts5": fts,
+    return {"files": files, "chunks": chunks, "embeddings": emb, "links": links_n, "fts5": fts,
             "last_index": last[0] if last else None}
 
 

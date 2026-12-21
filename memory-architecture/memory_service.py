@@ -23,6 +23,7 @@ import json
 import os
 import re
 import secrets
+import signal
 import socket
 import sys
 import tempfile
@@ -37,6 +38,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import indexer as ix  # noqa: E402
 
 PORT = int(os.environ.get("REACHY_MEMORY_PORT", "8771"))
+BIND_SPEC = os.environ.get("REACHY_MEMORY_BIND", "auto").strip()
 LOG_DIR = ix.STATE_DIR / "logs"
 LOG_PATH = LOG_DIR / "memory_service.log"
 MAX_BODY = 4_000_000
@@ -82,6 +84,25 @@ def allowed(addr: str) -> bool:
     if ip.version == 6 and ip.ipv4_mapped:
         ip = ip.ipv4_mapped
     return ip.is_private or ip.is_loopback or ip.is_link_local
+
+
+def resolve_bind_hosts(spec: str | None = None) -> list[str]:
+    """Resolve bind addresses from REACHY_MEMORY_BIND ('127.0.0.1'/'loopback', 'auto', or CSV of private IPs)."""
+    raw = (BIND_SPEC if spec is None else spec).strip().lower()
+    if raw in ("127.0.0.1", "loopback", "localhost"):
+        return ["127.0.0.1"]
+    if not raw or raw == "auto":
+        return list(dict.fromkeys([lan_ip(), "127.0.0.1"]))
+    hosts: list[str] = []
+    for part in raw.split(","):
+        h = part.strip()
+        if not h:
+            continue
+        if h == "localhost":
+            h = "127.0.0.1"
+        if allowed(h) and h not in hosts:
+            hosts.append(h)
+    return hosts or ["127.0.0.1"]
 
 
 def new_id(prefix: str) -> str:
@@ -273,7 +294,9 @@ def do_health() -> dict:
     return {"ok": True, "service": "reachy-memory", "version": 1,
             "uptime_s": round(time.time() - START),
             "index": {"files": snap["files"], "chunks": snap["chunks"], "embeddings": snap["embeddings"],
+                      "links": snap.get("links", 0), "graph_hops_default": ix.GRAPH_HOPS_DEFAULT,
                       "fts5": snap["fts5"], "last_index": snap["last_index"]},
+            "bind_mode": BIND_SPEC or "auto",
             "ollama": {"ready": snap["ollama_ready"], "model": ix.EMBED_MODEL, "cutoff_ms": int(ix.EMBED_CUTOFF_S * 1000),
                        "error": snap["ollama_error"]},
             "allowlist": ix.root_status(),
@@ -371,7 +394,8 @@ class H(BaseHTTPRequestHandler):
                         self._send(400, {"ok": False, "error": "query must be a non-empty string"})
                         return
                     out = ix.search(q.strip()[:500], str(body.get("scope", "all")), body.get("limit", 3),
-                                    use_vectors=not bool(body.get("fts_only", False)))
+                                    use_vectors=not bool(body.get("fts_only", False)),
+                                    graph_hops=body.get("graph_hops"))
                     code = 200
                 elif u.path == "/capture":
                     code, out = do_capture(body)
@@ -390,24 +414,53 @@ class H(BaseHTTPRequestHandler):
 
 def main() -> None:
     ix.ensure_state_dirs()
-    t0 = time.perf_counter()
     ix.ollama_ready(max_age=0.0)
     st = ix.reindex()
     log("initial index: " + json.dumps(st))
     ix.start_background()
-    ip = lan_ip()
+    hosts = resolve_bind_hosts()
     servers = []
-    for host in dict.fromkeys([ip, "127.0.0.1"]):
+    for host in hosts:
         try:
             servers.append(FastHTTPServer((host, PORT), H))
         except OSError as e:
             log("cannot bind " + host + ":" + str(PORT) + ": " + str(e))
     if not servers:
         sys.exit(1)
+
+    shutdown_once = threading.Event()
+
+    def _shutdown(signum, _frame):
+        if shutdown_once.is_set():
+            return
+        shutdown_once.set()
+        log("received signal " + str(signum) + "; shutting down cleanly")
+        ix._bg_stop.set()
+        for srv in servers:
+            threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, _shutdown)
+        except ValueError:
+            pass
+
     log("memory service listening on " + ", ".join(s.server_address[0] for s in servers) + " port " + str(PORT))
+    threads = []
     for s in servers[1:]:
-        threading.Thread(target=s.serve_forever, daemon=True).start()
-    servers[0].serve_forever()
+        t = threading.Thread(target=s.serve_forever, daemon=True)
+        t.start()
+        threads.append(t)
+    try:
+        servers[0].serve_forever()
+    finally:
+        ix._bg_stop.set()
+        for s in servers:
+            try:
+                s.server_close()
+            except OSError:
+                pass
+        ix.checkpoint_wal()
 
 
 if __name__ == "__main__":
